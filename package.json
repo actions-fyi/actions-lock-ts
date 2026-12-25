@@ -1,0 +1,43 @@
+{
+  "name": "@actions-fyi/actions-lock",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Reads, checks and writes GitHub Actions lockfiles (.github/workflows/actions.lock)",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/actions-fyi/actions-lock-ts.git"
+  },
+  "files": [
+    "dist",
+    "THIRD_PARTY_NOTICES.md"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc --project tsconfig.build.json",
+    "format": "oxfmt",
+    "format:check": "oxfmt --check",
+    "test": "vitest run --coverage",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "@vitest/coverage-v8": "5.1.2",
+    "oxfmt": "0.84.0",
+    "typescript": "7.1.2",
+    "vitest": "5.1.2"
+  },
+  "engines": {
+    "node": ">=22.12"
+  },
+  "packageManager": "pnpm@12.30.1"
+}
