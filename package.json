@@ -1,7 +1,6 @@
 {
   "name": "@actions-fyi/actions-lock",
   "version": "0.0.0",
-  "private": true,
   "description": "Reads, checks and writes GitHub Actions lockfiles (.github/workflows/actions.lock)",
   "license": "MIT",
   "repository": {

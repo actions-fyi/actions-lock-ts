@@ -1,0 +1,23 @@
+name: npm Release
+# A workflow template of actions-fyi/.github: a public repository with an npm package at its root
+# adds it from Actions > New workflow. When the release manager publishes a release, it builds the
+# package with the tag's version and publishes it to npm with provenance. The jobs live in
+# _npm-release.yml of actions-fyi/shared-workflows; see there.
+#
+# It publishes with npm's trusted publishing, without a token. The package's trusted publisher on
+# npm names this file, npm-release.yml, so the file must keep its name, and the environment release,
+# which the repository needs: it must admit only v* tags and have required reviewers.
+on:
+  release:
+    types: [published]
+
+permissions: {}
+
+jobs:
+  npm:
+    name: npm
+    # What the jobs of _npm-release.yml declare; a called job can't get more.
+    permissions:
+      contents: read # Check the repository out, and compare the tag with the default branch
+      id-token: write # Publish to npm with trusted publishing, and sign the provenance
+    uses: actions-fyi/shared-workflows/.github/workflows/_npm-release.yml@v14.0.0
