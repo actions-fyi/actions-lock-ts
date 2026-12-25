@@ -45,6 +45,8 @@ describe('parseYaml', () => {
     ['a lone surrogate', 'a: \ud800\n'],
     ['a byte order mark inside the text', 'a: \ufeff1\n'],
     ['an unknown alias', 'a: *missing\n'],
+    ['quoted text that continues on a less indented line', 'a:\n  b: "x\ny"\n'],
+    ['content after the end of a document', 'a: 1\n... b\n'],
   ])('refuses %s', (_, text) => {
     expect(() => parseYaml(text)).toThrow(YamlError);
   });
