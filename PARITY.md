@@ -4,6 +4,12 @@ The reference is [`gh actions-lock`](https://github.com/github/gh-actions-lock) 
 
 Each `expected.lock` in `test/fixtures/lockfiles` was written by the Go code from the `input.lock` beside it. To update one, load `input.lock` with the Go tool's `LoadStateAt` and call `Save`.
 
+`test/fixtures/scenarios.json` holds what the Go tool did in each scenario of `test/scenarios`, against a made-up GitHub. To record it again, build the Go tool and run:
+
+```sh
+node scripts/record-scenarios.ts <path to gh-actions-lock>
+```
+
 ## Content that only the Go tool accepts
 
 Two YAML parsers can read unusual content differently, and a check that misses a `uses:` is worse than one that refuses a file. So this library refuses:
@@ -26,19 +32,47 @@ A `./` action whose file only the Go tool can read is a warning here and can be 
 
 A few kinds of malformed YAML, such as a tab after `- `. In comparisons on generated files, both tools found the same `uses:` values in every workflow that both accepted.
 
+## Looking up and locking
+
+Safer results:
+
+- A pin that a workflow lists without an entry is locked again. The Go tool stops with "missing SHA for …".
+- An action file on GitHub that mentions `composite` but can't be read is an error. Otherwise the actions it uses would go missing without notice.
+- A folder of a repository that is already locked at the same ref is read at the locked commit. The Go tool reads what the ref points at now, so it can record actions that the locked commit does not use. The entry also stays at its commit when the repository was renamed.
+- A `uses:` with a YAML anchor, an alias or escapes is never edited, because the edit could change other steps. If it has to change, because the repository was renamed, the result is a `repo-renamed` error.
+- Only a real comment behind a value is removed with the old version, and line endings are kept.
+- A verified pin is not narrowed to a tag with an `@` in its name, which no `uses:` could name.
+
+The same result however it is written or run:
+
+- Repository names are compared without regard to case everywhere. The Go tool can lose a `uses` relation when two files spell a name differently.
+- When entries of one repository record different IDs, `repo-replaced` always names the same one. The Go tool's choice varies between runs.
+
+Findings:
+
+- Problems of an entry that another workflow has locked are reported for every workflow that uses it.
+- Refused writes, two entries that would get the same name, invalid files and invalid `$/` refs are findings. The Go tool stops with an error for some of them.
+- `repo-renamed` and `ref-moved` warnings are left out when the run itself settled them.
+- `version-ref` names its action in `dependency`. `run-only` is also reported with `relock`.
+- An entry on another host than `homeHost` throws a `LockfileError` with the code `other-host`.
+
 ## Messages
 
 - YAML syntax errors, wrong shapes, repeated keys, missing action files and newer lockfile formats are worded differently.
 - When a file has several errors, another one may be reported first.
 
-Findings use the same categories, severities and wording as the Go tool.
+- The advice to try again names no time, and the age of a release has a single unit.
+- A missing action of the repository itself is described without a path on disk.
+
+Otherwise findings use the same categories, severities and wording as the Go tool.
 
 ## Left out
 
-- `--ignore-local-actions`, and checking only some workflows.
 - The `confidence`, `required_by` and `doc_url` fields of a finding.
 - Protection against symbolic links. The caller provides the files and has to handle links.
-- Everything that needs GitHub: resolving refs, and checking that a locked commit belongs to its ref.
-- Rewriting workflows.
+- Retries, and other ways to sign in after GitHub refused a request. The caller's client can do both.
+- Looking up actions on another host than the repository's own.
+- `--fail-on-warning`, and the cooldown in the user's own settings. Only the repository's Dependabot configuration is read.
+- The terminal interface, and everything that uses a local `git` or `gh`.
 
 `serializeLockfile` returns `undefined` where the Go tool deletes the file.

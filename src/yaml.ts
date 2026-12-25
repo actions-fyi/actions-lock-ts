@@ -23,6 +23,7 @@ interface NodeBase {
   /** Position in the source, in UTF-16 units. */
   readonly offset: number;
   readonly tagged: boolean;
+  readonly anchored: boolean;
 }
 
 export interface ScalarNode extends NodeBase {
@@ -65,6 +66,8 @@ export interface YamlDocument {
   readonly root: YamlNode | undefined;
   /** The first explicitly tagged node, such as `!!int 1`. */
   readonly firstTagged: YamlNode | undefined;
+  /** The first anchor, such as `&name`. */
+  readonly firstAnchor: YamlNode | undefined;
   /** The first alias, such as `*name`. */
   readonly firstAlias: YamlNode | undefined;
   position(node: YamlNode): Position;
@@ -153,6 +156,7 @@ export function parseYaml(text: string): YamlDocument {
     return {
       root,
       firstTagged: tree.firstTagged,
+      firstAnchor: tree.firstAnchor,
       firstAlias: tree.firstAlias,
       position: (node) => position(node.offset),
     };
@@ -197,6 +201,7 @@ type SourceNode = Alias | Scalar | YAMLMap | YAMLSeq;
 /** Converts one document, resolving each alias to the latest anchor before it. */
 class TreeBuilder {
   firstTagged: YamlNode | undefined;
+  firstAnchor: YamlNode | undefined;
   firstAlias: YamlNode | undefined;
   readonly #anchors = new Map<string, ResolvedNode>();
   readonly #position: (offset: number) => Position;
@@ -224,17 +229,29 @@ class TreeBuilder {
       return this.#scalar(source);
     }
     // The parser leaves out the value of `? key` and of `{ key }`.
-    return { kind: 'scalar', value: '', plain: true, tagged: false, offset: this.#lastOffset };
+    return {
+      kind: 'scalar',
+      value: '',
+      plain: true,
+      tagged: false,
+      anchored: false,
+      offset: this.#lastOffset,
+    };
   }
 
   #base(source: SourceNode): NodeBase {
     this.#lastOffset = source.range?.[0] ?? this.#lastOffset;
-    return { offset: this.#lastOffset, tagged: Boolean(source.tag) };
+    return {
+      offset: this.#lastOffset,
+      tagged: Boolean(source.tag),
+      anchored: !isAlias(source) && Boolean(source.anchor),
+    };
   }
 
   #register(source: Exclude<SourceNode, Alias>, node: ResolvedNode): void {
     if (source.anchor) {
       this.#anchors.set(source.anchor, node);
+      this.firstAnchor ??= node;
     }
     if (node.tagged) {
       this.firstTagged ??= node;

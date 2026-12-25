@@ -1,3 +1,4 @@
+import { isDockerUse, readImage, type ContainerImage } from './images.ts';
 import {
   formatAction,
   hasSelfRepositoryVersion,
@@ -9,6 +10,7 @@ import {
   type UsesPosition,
 } from './uses.ts';
 import {
+  findEntry,
   parseYaml,
   rawValue,
   readMapping,
@@ -31,6 +33,8 @@ export interface WorkflowScan {
   readonly selfRepositoryActions: readonly string[];
   /** `$/…@ref` values, which are never valid. */
   readonly versionedSelfRepositoryUses: readonly string[];
+  /** Container images that are not pinned by digest. */
+  readonly images: readonly ContainerImage[];
   /** What is wrong with each value the Actions backend rejects. */
   readonly problems: readonly string[];
 }
@@ -43,6 +47,8 @@ export class WorkflowError extends Error {
 interface FoundUse {
   readonly value: string;
   readonly position: UsesPosition;
+  /** The value as written, which may be an alias. */
+  readonly node: YamlNode;
 }
 
 const USES = 'uses';
@@ -61,6 +67,7 @@ type StepRole = (typeof StepRole)[keyof typeof StepRole];
  */
 class UsesFinder {
   readonly #document: YamlDocument;
+  readonly images: ContainerImage[] = [];
   readonly #jobs = new Set<YamlNode>();
   readonly #steps: Readonly<Record<StepRole, Set<YamlNode>>> = {
     composite: new Set(),
@@ -78,7 +85,9 @@ class UsesFinder {
     const jobs = this.#entries(root.get('jobs'));
     return [
       ...this.#stepList(runs.get('steps'), StepRole.Composite),
-      ...jobs.flatMap(({ value }) => this.#job(resolveAlias(value))),
+      ...jobs.flatMap(({ key, value }) =>
+        this.#job(resolveAlias(value), `job ${rawValue(resolveAlias(key))}`),
+      ),
     ];
   }
 
@@ -95,13 +104,31 @@ class UsesFinder {
     return mapping?.kind === 'mapping' ? mapping.entries : [];
   }
 
-  #job(job: YamlNode): readonly FoundUse[] {
+  #job(job: YamlNode, name: string): readonly FoundUse[] {
     if (this.#jobs.has(job)) {
       return [];
     }
     this.#jobs.add(job);
     const fields = this.#fields(job);
-    return [...usesOf(fields, 'job'), ...this.#stepList(fields.get('steps'), StepRole.Job)];
+    const steps = this.#stepList(fields.get('steps'), StepRole.Job);
+    const services = this.#entries(fields.get('services')).map(
+      ({ key, value }) =>
+        [this.#container(value), `${name} service ${rawValue(resolveAlias(key))}`] as const,
+    );
+    const images: readonly (readonly [value: string, where: string])[] = [
+      ...steps.flatMap(({ value }) => (isDockerUse(value) ? [[value, name] as const] : [])),
+      [this.#container(fields.get('container')), `${name} container`],
+      ...services,
+    ];
+    this.images.push(...images.flatMap(([value, where]) => readImage(value, where) ?? []));
+    return [...usesOf(fields, 'job'), ...steps];
+  }
+
+  /** Reads the image of a container: a name, or a mapping with `image:`. */
+  #container(node: YamlNode | undefined): string {
+    const container = node && resolveAlias(node);
+    const image = container?.kind === 'mapping' ? findEntry(container, 'image')?.value : container;
+    return image ? rawValue(resolveAlias(image)) : '';
   }
 
   #stepList(node: YamlNode | undefined, role: StepRole): readonly FoundUse[] {
@@ -133,7 +160,7 @@ function usesOf(
 ): readonly FoundUse[] {
   const node = fields.get(USES);
   const value = node ? rawValue(resolveAlias(node)).trim() : '';
-  return value ? [{ value, position }] : [];
+  return node && value ? [{ value, position, node }] : [];
 }
 
 function rejectExpressions(values: readonly string[]): void {
@@ -181,12 +208,13 @@ class ScanBuilder {
     }
   }
 
-  build(): WorkflowScan {
+  build(images: readonly ContainerImage[]): WorkflowScan {
     return {
       actions: [...this.#actions.values()],
       localPaths: [...this.#localPaths],
       selfRepositoryActions: [...this.#selfRepositoryActions],
       versionedSelfRepositoryUses: [...this.#versioned],
+      images,
       problems: [...this.#problems],
     };
   }
@@ -199,17 +227,22 @@ class ScanBuilder {
  * an expression, for which GitHub Actions rejects the whole file.
  */
 export function scanWorkflow(text: string): WorkflowScan {
-  const found = findUses(text);
-  rejectExpressions(found.map(({ value }) => value));
+  const { uses, images } = findUses(text);
+  rejectExpressions(uses.map(({ value }) => value));
 
   const builder = new ScanBuilder();
-  found.forEach((use) => builder.add(use));
-  return builder.build();
+  uses.forEach((use) => builder.add(use));
+  return builder.build(images);
 }
 
-function findUses(text: string): readonly FoundUse[] {
+/** Finds every `uses:` of a workflow with its place in the text. */
+export function findUses(text: string): {
+  readonly uses: readonly FoundUse[];
+  readonly images: readonly ContainerImage[];
+} {
   try {
-    return new UsesFinder(parseYaml(text)).find();
+    const finder = new UsesFinder(parseYaml(text));
+    return { uses: finder.find(), images: finder.images };
   } catch (cause) {
     if (cause instanceof YamlError) {
       throw new WorkflowError(`parsing workflow YAML: ${describeYamlError(cause)}`, { cause });
@@ -235,6 +268,40 @@ export function isActionDefinition(text: string): boolean {
   }
 }
 
+/** What an action definition says it runs. */
+interface ActionDefinition {
+  /** The value of `runs.using`, as written. */
+  readonly using: string;
+  /** The `uses:` value of each step that has one. */
+  readonly uses: readonly string[];
+  /** The value of `runs.image`. */
+  readonly image: string;
+}
+
+function readActionDefinition(document: YamlDocument): ActionDefinition {
+  const text = (node: YamlNode | undefined): string =>
+    ((node && readText(document, node)) ?? '').trim();
+  const runsNode = document.root && readMapping(document, document.root).get('runs');
+  const runs = runsNode && readMapping(document, runsNode);
+  const steps = runs?.get('steps');
+  // Aliases can repeat one step many times; it only has to be read once.
+  const uniqueSteps = new Set((steps ? readSequence(document, steps) : []).map(resolveAlias));
+  const values = [...uniqueSteps].map((step) => text(readMapping(document, step).get(USES)));
+  const using = runs?.get('using');
+  return {
+    using: (using && readText(document, using)) ?? '',
+    uses: values.filter(Boolean),
+    image: text(runs?.get('image')),
+  };
+}
+
+function rethrowYamlError(cause: unknown): never {
+  if (cause instanceof YamlError) {
+    throw new WorkflowError(describeYamlError(cause), { cause });
+  }
+  throw cause;
+}
+
 /**
  * Reads the step-level `uses:` values of an action definition. Only a composite
  * action has any.
@@ -243,29 +310,48 @@ export function isActionDefinition(text: string): boolean {
  */
 export function readActionUses(text: string): readonly string[] {
   try {
-    const document = parseYaml(text);
-    if (!document.root) {
+    const { using, uses } = readActionDefinition(parseYaml(text));
+    if (using !== COMPOSITE) {
       return [];
     }
-    const runsNode = readMapping(document, document.root).get('runs');
-    const runs = runsNode && readMapping(document, runsNode);
-    const using = runs?.get('using');
-    const steps = runs?.get('steps');
-    // Aliases can repeat one step many times; it only has to be read once.
-    const uniqueSteps = new Set((steps ? readSequence(document, steps) : []).map(resolveAlias));
-    const values = [...uniqueSteps].map((step) => {
-      const uses = readMapping(document, step).get(USES);
-      return ((uses && readText(document, uses)) ?? '').trim();
-    });
-    if (!using || readText(document, using) !== COMPOSITE) {
-      return [];
-    }
-    rejectExpressions(values);
-    return values.filter(Boolean);
+    rejectExpressions(uses);
+    return uses;
   } catch (cause) {
-    if (cause instanceof YamlError) {
-      throw new WorkflowError(describeYamlError(cause), { cause });
+    return rethrowYamlError(cause);
+  }
+}
+
+const DOCKER = 'docker';
+
+/** What the action file of a remote action leads to. */
+export interface ActionManifest {
+  /** The `uses:` values of a composite action. */
+  readonly uses: readonly string[];
+  /** The image of a Docker action: a reference or the path of a Dockerfile. */
+  readonly image: string;
+}
+
+/**
+ * Reads the action file of a remote action. Unlike in this repository, anchors
+ * are not supported there.
+ *
+ * @throws {WorkflowError} when a composite action can't be read. Any other
+ * action has nothing to lock, so its syntax does not matter here.
+ */
+export function readActionManifest(text: string): ActionManifest {
+  try {
+    const document = parseYaml(text);
+    if (document.firstAnchor) {
+      const { line } = document.position(document.firstAnchor);
+      throw new YamlError(`YAML anchors and aliases are not supported (line ${line})`);
     }
-    throw cause;
+    const { using, uses, image } = readActionDefinition(document);
+    const kind = using.toLowerCase();
+    return { uses: kind === COMPOSITE ? uses : [], image: kind === DOCKER ? image : '' };
+  } catch (cause) {
+    if (cause instanceof YamlError && !text.toLowerCase().includes(COMPOSITE)) {
+      return { uses: [], image: '' };
+    }
+    return rethrowYamlError(cause);
   }
 }

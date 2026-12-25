@@ -76,6 +76,8 @@ export const LockfileErrorCode = {
   Invalid: 'invalid',
   /** The lockfile was written by a newer tool. */
   FutureVersion: 'future-version',
+  /** An action is locked on another GitHub host, which the client can't ask. */
+  OtherHost: 'other-host',
 } as const;
 export type LockfileErrorCode = (typeof LockfileErrorCode)[keyof typeof LockfileErrorCode];
 

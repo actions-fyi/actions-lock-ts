@@ -43,6 +43,7 @@ jobs:
       localPaths: ['./local-action'],
       selfRepositoryActions: ['$/', '$/actions/foo'],
       versionedSelfRepositoryUses: ['$/actions/expression@${{ matrix.ref }}', '$/actions/foo@v1'],
+      images: [{ kind: 'tag', name: 'alpine:3.18', where: 'job build' }],
       problems: ['uses: actions/checkout is not an action reference the Actions backend accepts'],
     });
   });
