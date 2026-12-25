@@ -393,7 +393,8 @@ describe('shape', () => {
     ['an entry that is text', 'version: v0.0.2\ndependencies:\n  o/r@v1: x\n', 'line 3'],
     ['a file that is a list', '- version: v0.0.3\n', 'line 1'],
     ['an explicit tag', 'version: !!str v0.0.3\n', 'explicit YAML tags are not supported'],
-    ['a merge key', 'x: &x {}\n<<: *x\nversion: v0.0.3\n', 'merge keys are not supported'],
+    ['an alias', 'version: &v v0.0.3\nworkflows:\n  *v : []\n', 'YAML aliases are not supported'],
+    ['a merge key', '<<: {}\nversion: v0.0.3\n', 'merge keys are not supported'],
     ['content that is not YAML', 'version: [v0.0.3\n', 'line'],
   ])('%s is refused with its place', (_, text, message) => {
     const error = thrownBy(() => parseLockfile(text));

@@ -139,6 +139,41 @@ jobs:
     expect(actionsOf(`jobs:\n  b:\n    steps:\n${step}`)).toEqual([]);
   });
 
+  test.each([
+    ['jobs', 'jobs: {}\njobs: {}\n'],
+    ['a job', 'jobs:\n  a: {}\n  a: {}\n'],
+    ['steps', 'jobs:\n  a:\n    steps: []\n    steps: []\n'],
+    ['uses', 'jobs:\n  a:\n    steps:\n      - uses: a/b@v1\n        uses: a/c@v1\n'],
+    ['uses through an alias', 'x: &u uses\njobs:\n  a:\n    uses: ./x.yml\n    *u : a/c@v1\n'],
+  ])('refuses a workflow that repeats %s', (_, text) => {
+    expect(() => scanWorkflow(text)).toThrow('is already defined');
+  });
+
+  test('refuses a merge key where it could bring in a uses', () => {
+    const text = 'x: &x\n  uses: a/b@v1\njobs:\n  a:\n    steps:\n      - <<: *x\n';
+    expect(() => scanWorkflow(text)).toThrow('merge keys are not supported');
+  });
+
+  test('reads a job without a name', () => {
+    expect(actionsOf('jobs:\n  ~:\n    steps:\n      - uses: a/b@v1\n')).toEqual(['a/b@v1']);
+  });
+
+  // Reading each repetition would take minutes for these files.
+  test.each([
+    [
+      'jobs',
+      (step: string, times: number) =>
+        `x: &j\n  steps:\n${step.repeat(times)}jobs:\n${Array.from({ length: times }, (_, i) => `  j${i}: *j\n`).join('')}`,
+    ],
+    [
+      'parallel groups',
+      (step: string, times: number) =>
+        `x: &p\n${step.repeat(times)}y: &s\n  parallel: *p\njobs:\n  a:\n    steps:\n${'      - *s\n'.repeat(times)}`,
+    ],
+  ])('reads %s that aliases repeat only once', (_, build) => {
+    expect(actionsOf(build('    - uses: a/b@v1\n', 20_000))).toEqual(['a/b@v1']);
+  });
+
   test('finds nothing in an empty file', () => {
     expect(actionsOf('')).toEqual([]);
   });

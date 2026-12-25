@@ -191,9 +191,12 @@ class LockfileReader {
   }
 
   read(): Lockfile {
-    const { root, firstTagged } = this.#document;
+    const { root, firstTagged, firstAlias } = this.#document;
     if (firstTagged) {
       throw this.#fail(firstTagged, 'explicit YAML tags are not supported');
+    }
+    if (firstAlias) {
+      throw this.#fail(firstAlias, 'YAML aliases are not supported');
     }
     if (!root) {
       throw invalid('dependency lockfile version is required');

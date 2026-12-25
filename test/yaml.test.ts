@@ -1,6 +1,11 @@
 import { describe, expect, test } from 'vitest';
-import { findValue, parseYaml, rawValue, readMapping, YamlError } from '../src/yaml.ts';
+import { parseYaml, readMapping, readText, YamlError, type YamlDocument } from '../src/yaml.ts';
 import { thrownBy } from './support.ts';
+
+function textAt(document: YamlDocument, key: string): string | undefined {
+  const node = document.root && readMapping(document, document.root).get(key);
+  return node && readText(document, node);
+}
 
 describe('parseYaml', () => {
   test.each([
@@ -14,13 +19,11 @@ describe('parseYaml', () => {
     ['"v\\" b"', 'v" b'],
     ['"v\\\\"', 'v\\'],
   ])('keeps the value %s as written', (source, value) => {
-    const root = parseYaml(`a: ${source}\n`).root;
-    const node = findValue(root, 'a');
-    expect(node && rawValue(node)).toBe(value);
+    expect(textAt(parseYaml(`a: ${source}\n`), 'a')).toBe(value);
   });
 
   test('reads only the first document but checks them all', () => {
-    expect(rawValue(findValue(parseYaml('a: 1\n---\na: 2\n').root, 'a') ?? fail())).toBe('1');
+    expect(textAt(parseYaml('a: 1\n---\na: 2\n'), 'a')).toBe('1');
     expect(() => parseYaml('a: 1\n---\na: [\n')).toThrow(YamlError);
   });
 
@@ -65,7 +68,3 @@ describe('parseYaml', () => {
     expect(parseYaml(`l0: &l0 [x]\n${levels.join('')}`).root?.kind).toBe('mapping');
   });
 });
-
-function fail(): never {
-  throw new Error('expected a value');
-}

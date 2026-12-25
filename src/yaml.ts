@@ -65,6 +65,8 @@ export interface YamlDocument {
   readonly root: YamlNode | undefined;
   /** The first explicitly tagged node, such as `!!int 1`. */
   readonly firstTagged: YamlNode | undefined;
+  /** The first alias, such as `*name`. */
+  readonly firstAlias: YamlNode | undefined;
   position(node: YamlNode): Position;
 }
 
@@ -151,6 +153,7 @@ export function parseYaml(text: string): YamlDocument {
     return {
       root,
       firstTagged: tree.firstTagged,
+      firstAlias: tree.firstAlias,
       position: (node) => position(node.offset),
     };
   } catch (cause) {
@@ -194,6 +197,7 @@ type SourceNode = Alias | Scalar | YAMLMap | YAMLSeq;
 /** Converts one document, resolving each alias to the latest anchor before it. */
 class TreeBuilder {
   firstTagged: YamlNode | undefined;
+  firstAlias: YamlNode | undefined;
   readonly #anchors = new Map<string, ResolvedNode>();
   readonly #position: (offset: number) => Position;
   #lastOffset = 0;
@@ -246,7 +250,9 @@ class TreeBuilder {
         this.#position(base.offset),
       );
     }
-    return { ...base, kind: 'alias', name: source.source, target };
+    const node: AliasNode = { ...base, kind: 'alias', name: source.source, target };
+    this.firstAlias ??= node;
+    return node;
   }
 
   #scalar(source: Scalar): ScalarNode {
@@ -313,12 +319,6 @@ export function findEntry(node: YamlNode | undefined, key: string): MappingEntry
   return node.entries.find((entry) => entry.key.kind === 'scalar' && entry.key.value === key);
 }
 
-/** The value under `key`, with an alias replaced by its target. */
-export function findValue(node: YamlNode | undefined, key: string): ResolvedNode | undefined {
-  const entry = findEntry(node, key);
-  return entry && resolveAlias(entry.value);
-}
-
 function shapeError(document: YamlDocument, node: YamlNode, expected: string): YamlError {
   return new YamlError(`expected ${expected}, found a ${node.kind}`, document.position(node));
 }
@@ -352,15 +352,19 @@ function keyIdentity(key: YamlNode): string {
   return `${key.kind}:${key.kind === 'alias' ? key.name : rawValue(key)}`;
 }
 
+function duplicateKey(document: YamlDocument, key: YamlNode): YamlError {
+  return new YamlError(
+    `mapping key ${JSON.stringify(rawValue(resolveAlias(key)))} is already defined`,
+    document.position(key),
+  );
+}
+
 function rejectDuplicateKeys(document: YamlDocument, mapping: MappingNode): void {
   const seen = new Set<string>();
   for (const { key } of mapping.entries) {
     const identity = keyIdentity(key);
     if (seen.has(identity)) {
-      throw new YamlError(
-        `mapping key ${JSON.stringify(rawValue(key))} is already defined`,
-        document.position(key),
-      );
+      throw duplicateKey(document, key);
     }
     seen.add(identity);
   }
@@ -387,6 +391,10 @@ export function readMapping(document: YamlDocument, node: YamlNode): ReadonlyMap
       throw new YamlError('merge keys are not supported', document.position(key));
     }
     const name = readText(document, key);
+    // An alias can spell a name that the mapping already has.
+    if (name !== undefined && values.has(name)) {
+      throw duplicateKey(document, key);
+    }
     if (name !== undefined) {
       values.set(name, value);
     }

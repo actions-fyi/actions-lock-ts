@@ -11,7 +11,9 @@ Two YAML parsers can read unusual content differently, and a check that misses a
 - Quoted text that continues on a less indented line, and content after a `...` line.
 - Some malformed YAML that the Go parser tolerates.
 - Explicit tags such as `!!str`, and merge keys (`<<`), in a lockfile.
-- Merge keys in an action file. GitHub Actions does not support them.
+- Anchors that are used again (`*name`) in a lockfile, because a small file could then stand for a huge one.
+- Merge keys in a workflow or action file. GitHub Actions does not support them.
+- Repeated keys in the parts of a workflow that lead to a `uses:`. The Go tool checks only the first one.
 - Carriage returns without a line feed, control characters, and the line breaks U+0085, U+2028 and U+2029.
 - Workflow and action files larger than 1 MiB. The Go tool has this limit only for lockfiles.
 - Owner and repository IDs above 2^53 - 1, which JavaScript numbers can't hold exactly.
