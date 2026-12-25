@@ -1,3 +1,5 @@
+import { isDockerUse, readImage, type ContainerImage } from './images.ts';
+import { keyOfAction } from './issue.ts';
 import {
   formatAction,
   hasSelfRepositoryVersion,
@@ -32,7 +34,10 @@ export interface NestedLocalUse {
 /** What the `$/…` actions of a workflow use, directly or through each other. */
 export interface ActionScan {
   readonly actions: readonly ActionRef[];
+  /** The action files that name each action, by {@link actionFileKey}. */
+  readonly files: ReadonlyMap<string, readonly string[]>;
   readonly localUses: readonly NestedLocalUse[];
+  readonly images: readonly ContainerImage[];
   readonly versionedSelfRepositoryUses: readonly string[];
   readonly problems: readonly string[];
   /** Why an action could not be read. */
@@ -46,6 +51,11 @@ interface ActionFile {
 
 const ACTION_FILE_NAMES: readonly string[] = ['action.yml', 'action.yaml'];
 const MAX_DEPTH = 100;
+
+/** Names an action whatever the spelling of its repository. */
+export function actionFileKey(action: ActionRef): string {
+  return JSON.stringify([keyOfAction(action), action.path]);
+}
 
 /** Resolves `.` and `..` in a path. Undefined when it leaves the repository. */
 export function normalizePath(path: string): string | undefined {
@@ -61,6 +71,10 @@ export function normalizePath(path: string): string | undefined {
     }
   }
   return segments.join('/');
+}
+
+function join(directory: string, name: string): string {
+  return directory ? `${directory}/${name}` : name;
 }
 
 /** Reads in-repository action files, each at most once. */
@@ -80,7 +94,7 @@ export class ActionReader {
 
   async #load(directory: string): Promise<ActionFile> {
     for (const name of ACTION_FILE_NAMES) {
-      const path = directory ? `${directory}/${name}` : name;
+      const path = join(directory, name);
       const text = await this.#files.read(path);
       if (text === undefined) {
         continue;
@@ -100,7 +114,9 @@ export class ActionReader {
   /** Follows step-level `$/…` values to every remote action they reach. */
   async scan(roots: readonly string[]): Promise<ActionScan> {
     const actions = new Map<string, ActionRef>();
+    const files = new Map<string, Set<string>>();
     const localUses = new Map<string, NestedLocalUse>();
+    const images: ContainerImage[] = [];
     const versioned = new Set<string>();
     const problems = new Set<string>();
     const errors: string[] = [];
@@ -138,10 +154,16 @@ export class ActionReader {
             }
             continue;
           }
+          const image = isDockerUse(value) && readImage(value, parent);
+          if (image) {
+            images.push(image);
+          }
           const uses = parseUses(value);
           if (uses.kind === 'action') {
             const key = formatAction(uses.action);
             actions.set(key, actions.get(key) ?? uses.action);
+            const fileKey = actionFileKey(uses.action);
+            files.set(fileKey, (files.get(fileKey) ?? new Set()).add(file.path));
           }
           if (uses.kind === 'local') {
             localUses.set(JSON.stringify([value, parent]), {
@@ -160,11 +182,25 @@ export class ActionReader {
 
     return {
       actions: [...actions.values()],
+      files: new Map([...files].map(([key, paths]) => [key, [...paths]])),
       localUses: [...localUses.values()],
+      images,
       versionedSelfRepositoryUses: [...versioned],
       problems: [...problems],
       errors,
     };
+  }
+
+  /** Whether the repository has a readable action at a `./…` path. */
+  async hasLocalAction(path: string): Promise<boolean> {
+    const directory = normalizePath(path.slice(LOCAL_PREFIX.length));
+    if (directory === undefined) {
+      return false;
+    }
+    const texts = await Promise.all(
+      ACTION_FILE_NAMES.map((name) => this.#files.read(join(directory, name))),
+    );
+    return texts.some((text) => text !== undefined);
   }
 
   /**

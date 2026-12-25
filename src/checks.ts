@@ -1,49 +1,8 @@
-import type { NestedLocalUse } from './action-scan.ts';
 import type { LockedAction, Lockfile } from './lockfile.ts';
-import { canonicalRef, formatPin, parsePin, pinKey, recordsOwnSha } from './pin.ts';
+import { Category, keyOfAction, type Finding, type Issue } from './issue.ts';
+import { formatPin, parsePin, recordsOwnSha, splitCommit } from './pin.ts';
 import { isFullSha, quote, shortSha, sorted } from './text.ts';
 import { formatAction, type ActionRef } from './uses.ts';
-
-/** What a finding is about. The names are the ones `gh actions-lock` reports. */
-export const Category = {
-  /** An action, or a whole workflow, has no lockfile entry. */
-  NotPinned: 'not-pinned',
-  /** A workflow file could not be read. */
-  InvalidWorkflow: 'invalid-workflow',
-  /** An action is pinned to a commit without naming a tag or branch. */
-  ShaAsRef: 'sha-as-ref',
-  /** The workflow names another ref than the lockfile. */
-  RefChanged: 'ref-changed',
-  /** The lockfile pins an action the workflow does not use. */
-  Stale: 'stale',
-  /** A `./…` action, which a lockfile can't cover. */
-  LocalAction: 'local-action',
-  /** A `$/…` value that carries a ref or can't be followed. */
-  InvalidSelfRepositoryRef: 'invalid-self-repository-ref',
-  /** An entry uses an action that has no entry of its own. */
-  IncompleteLockfile: 'incomplete-lockfile',
-} as const;
-export type Category = (typeof Category)[keyof typeof Category];
-
-/** Only an `error` makes a report invalid. */
-export type Severity = 'ok' | 'info' | 'warning' | 'error';
-
-export interface Finding {
-  readonly category: Category;
-  readonly severity: Severity;
-  /** The workflow's path. Absent when the finding is about the lockfile. */
-  readonly workflow?: string;
-  /** The action concerned, `owner/repo[/path]@ref`. */
-  readonly dependency?: string;
-  readonly detail: string;
-  readonly remediation?: string;
-}
-
-/** A finding, with the lockfile entry it already reports when there is one. */
-export interface EntryFinding {
-  readonly finding: Finding;
-  readonly entryKey?: string;
-}
 
 /** A workflow with the actions it uses, itself or through `$/…` actions. */
 export interface WorkflowUse {
@@ -72,24 +31,26 @@ interface WorkflowContext {
   readonly usesByKey: ReadonlyMap<string, ActionRef>;
 }
 
-type Check = (context: WorkflowContext) => readonly EntryFinding[];
+type Check = (context: WorkflowContext) => readonly Issue[];
 
-function repositoryOf(action: ActionRef): string {
+export function repositoryOf(action: ActionRef): string {
   return `${action.owner}/${action.repo}`.toLowerCase();
 }
 
-function keyOf(action: ActionRef): string {
-  return pinKey(action.owner, action.repo, canonicalRef(action.ref));
+/** The commit locked for a key. Empty when it has no entry. */
+export function lockedSha(lockfile: Lockfile, key: string): string {
+  return splitCommit(lockfile.dependencies.get(key)?.commit ?? '').hex;
 }
 
-/** Describes a finding about a lockfile entry rather than only about a use. */
-function entryFinding(
+/** Describes a finding about a lockfile entry that a workflow uses. */
+export function useIssue(
   finding: Omit<Finding, 'dependency'>,
-  repository: string,
-  ref: string,
-): EntryFinding {
-  const dependency = `${repository}@${ref}`;
-  return { finding: { ...finding, dependency }, entryKey: `${repository.toLowerCase()}@${ref}` };
+  { owner, repo, ref }: ActionRef,
+  sha: string,
+): Issue {
+  const action = { owner, repo, path: '', ref };
+  const dependency = `${owner}/${repo}@${ref}`;
+  return { finding: { ...finding, dependency }, entryKey: keyOfAction(action), sha, action };
 }
 
 const checkUntracked: Check = ({ workflow, listed }) =>
@@ -113,7 +74,7 @@ const checkNotPinned: Check = ({ workflow, listedKeys, pinsByRepository }) =>
   workflow.actions
     .filter(
       (action) =>
-        !listedKeys.has(keyOf(action)) &&
+        !listedKeys.has(keyOfAction(action)) &&
         (isFullSha(action.ref) || !pinsByRepository.has(repositoryOf(action))),
     )
     .map((action) => {
@@ -127,6 +88,8 @@ const checkNotPinned: Check = ({ workflow, listedKeys, pinsByRepository }) =>
           detail: `used in workflow but not pinned in lockfile (${repositoryOf(action)}${path}@${action.ref})`,
           remediation: 'pin with `gh actions-lock`',
         },
+        action,
+        isTracked: pinsByRepository.has(repositoryOf(action)),
       };
     });
 
@@ -145,27 +108,30 @@ const checkOwnShaRef: Check = ({ workflow, lockfile, listed = [], usesByKey }) =
       detail: `lock entry for ${key} records ref ${shortSha(entry.ref)}, a commit SHA rather than the tag or branch it was taken from; the Actions backend rejects this pin`,
       remediation: 'run `gh actions-lock` to record the tag or branch this commit came from',
     } as const;
-    return [entryFinding(finding, `${action.owner}/${action.repo}`, pin.ref)];
+    const issue = useIssue(finding, action, splitCommit(entry.commit).hex);
+    return [{ ...issue, isTracked: true, needsNewEntry: true }];
   });
 
 /**
  * Leaves out each action that a `$/…` action also uses. Other repositories can
  * run such an action without this lockfile, so a SHA there is its only pin.
  */
-function rewritableActions(workflow: WorkflowUse): readonly ActionRef[] {
+export function rewritableActions(workflow: WorkflowUse): readonly ActionRef[] {
   const held = new Set(
     workflow.selfRepositoryActions.map((action) =>
-      isFullSha(action.ref) ? action.ref : keyOf(action),
+      isFullSha(action.ref) ? action.ref : keyOfAction(action),
     ),
   );
-  return workflow.actions.filter((action) => !held.has(action.ref) && !held.has(keyOf(action)));
+  return workflow.actions.filter(
+    (action) => !held.has(action.ref) && !held.has(keyOfAction(action)),
+  );
 }
 
-const checkShaAsRef: Check = ({ workflow }) =>
+const checkShaAsRef: Check = ({ workflow, lockfile, listedKeys }) =>
   rewritableActions(workflow)
     .filter((action) => isFullSha(action.ref))
     .map((action) =>
-      entryFinding(
+      useIssue(
         {
           category: Category.ShaAsRef,
           severity: 'warning',
@@ -173,12 +139,13 @@ const checkShaAsRef: Check = ({ workflow }) =>
           detail: 'pinned to a bare SHA without a symbolic ref — weakens supply-chain traceability',
           remediation: `pin to a tag instead: https://github.com/${repositoryOf(action)}/releases`,
         },
-        `${action.owner}/${action.repo}`,
-        action.ref,
+        action,
+        (listedKeys.has(keyOfAction(action)) && lockedSha(lockfile, keyOfAction(action))) ||
+          action.ref,
       ),
     );
 
-const checkRefChanged: Check = ({ workflow, pinsByRepository }) =>
+const checkRefChanged: Check = ({ workflow, lockfile, pinsByRepository }) =>
   workflow.actions.flatMap((action) => {
     const candidates = pinsByRepository.get(repositoryOf(action)) ?? [];
     const [first] = candidates;
@@ -192,25 +159,24 @@ const checkRefChanged: Check = ({ workflow, pinsByRepository }) =>
       detail: `workflow uses ref ${quote(action.ref)} but lockfile pins ${quote(first.ref)}`,
       remediation: 're-run `gh actions-lock` to refresh the lockfile, or revert the uses: line',
     } as const;
-    return [entryFinding(finding, `${action.owner}/${action.repo}`, action.ref)];
+    return [useIssue(finding, action, lockedSha(lockfile, first.key))];
   });
 
-const checkStale: Check = ({ workflow, pins, usesByKey }) =>
+const checkStale: Check = ({ workflow, lockfile, pins, usesByKey }) =>
   pins
     .filter(({ key }) => !usesByKey.has(key))
-    .map(({ key, repository, ref }) =>
-      entryFinding(
-        {
-          category: Category.Stale,
-          severity: 'error',
-          workflow: workflow.path,
-          detail: `lockfile pins ${key} but no uses: in this workflow references it`,
-          remediation: 'run `gh actions-lock` to prune the unused entry',
-        },
-        repository,
-        ref,
-      ),
-    );
+    .map(({ key }) => ({
+      finding: {
+        category: Category.Stale,
+        severity: 'error',
+        workflow: workflow.path,
+        dependency: key,
+        detail: `lockfile pins ${key} but no uses: in this workflow references it`,
+        remediation: 'run `gh actions-lock` to prune the unused entry',
+      },
+      entryKey: key,
+      sha: lockedSha(lockfile, key),
+    }));
 
 interface Edge {
   readonly parent: string | undefined;
@@ -255,6 +221,7 @@ const checkGraph: Check = ({ workflow, lockfile, pins, usesByKey }) => {
         remediation: "run `gh actions-lock --relock` to rebuild the workflow's lock graph",
       },
       entryKey: key,
+      sha: lockedSha(lockfile, key),
     };
   });
 };
@@ -270,7 +237,7 @@ const CHECKS: readonly Check[] = [
 ];
 
 /** Compares one workflow with the lockfile. */
-export function checkWorkflow(workflow: WorkflowUse, lockfile: Lockfile): readonly EntryFinding[] {
+export function checkWorkflow(workflow: WorkflowUse, lockfile: Lockfile): readonly Issue[] {
   const listed = lockfile.workflows.get(workflow.path);
   const pins = (listed ?? []).flatMap((key) => {
     const pin = parsePin(key);
@@ -287,36 +254,53 @@ export function checkWorkflow(workflow: WorkflowUse, lockfile: Lockfile): readon
     listedKeys: new Set(pins.map(({ key }) => key)),
     // Reversed, so that the first of several uses is the one that stays.
     usesByKey: new Map(
-      workflow.actions.toReversed().map((action) => [keyOf(action), action] as const),
+      workflow.actions.toReversed().map((action) => [keyOfAction(action), action] as const),
     ),
   };
   return CHECKS.flatMap((check) => check(context));
 }
 
+/** What contains a `./…` value, when that is not the workflow itself. */
+export interface LocalUseParent {
+  /** The `$/…` action or the remote action, `owner/repo@ref`. */
+  readonly name: string;
+  /** The action file, when it is in this repository. */
+  readonly file?: string;
+}
+
+const LOCAL_FIXES = {
+  workflow:
+    "Pass --migrate-local-actions to lock this repo's copy as $/, or --ignore-local-actions to keep ./.",
+  remote: 'Pass --ignore-local-actions to keep ./.',
+} as const;
+
 /** Reports a `./…` action, which runs whatever the workspace then holds. */
 export function localActionFinding(
   workflow: string,
   path: string,
-  nested: NestedLocalUse | undefined,
-  usesRemoteActions: boolean,
+  parent: LocalUseParent | undefined,
+  isBlocking: boolean,
 ): Finding {
-  const common = { category: Category.LocalAction, workflow } as const;
-  if (!usesRemoteActions) {
-    const parent = nested ? ` used by ${nested.parent}` : '';
+  const common = {
+    category: Category.LocalAction,
+    workflow,
+    ...(parent && { parent: parent.name }),
+  } as const;
+  if (!isBlocking) {
     return {
       ...common,
       severity: 'warning',
-      detail: `cannot follow workspace-local action ${path}${parent}`,
+      detail: `cannot follow workspace-local action ${path}${parent ? ` used by ${parent.name}` : ''}`,
     };
   }
-  const subject = nested ? `${path} (in ${nested.file})` : path;
-  const fix = nested
-    ? `Change it to $/${path.slice('./'.length)} in ${nested.file}, or pass --ignore-local-actions to keep ./.`
-    : "Pass --migrate-local-actions to lock this repo's copy as $/, or --ignore-local-actions to keep ./.";
+  const container = parent && (parent.file ?? parent.name);
+  const fix = parent?.file
+    ? `Change it to $/${path.slice('./'.length)} in ${parent.file}, or pass --ignore-local-actions to keep ./.`
+    : LOCAL_FIXES[parent ? 'remote' : 'workflow'];
   return {
     ...common,
     severity: 'error',
-    detail: `${subject} runs whatever is in the workspace, so the lockfile can't cover it or the actions it uses; they'll fail when the lockfile is enforced. ${fix}`,
+    detail: `${path}${container ? ` (in ${container})` : ''} runs whatever is in the workspace, so the lockfile can't cover it or the actions it uses; they'll fail when the lockfile is enforced. ${fix}`,
   };
 }
 
@@ -349,12 +333,14 @@ export function checkUnreportedOwnShaEntries(
       return [];
     }
     const workflow = workflowsByKey.get(key)?.[0];
-    const { where, remediation } = locateEntry(workflow, parentsByKey.get(key)?.[0]);
+    const parent = parentsByKey.get(key)?.[0];
+    const { where, remediation } = locateEntry(workflow, parent);
     return [
       {
         category: Category.NotPinned,
         severity: 'error',
         ...(workflow && { workflow }),
+        ...(!workflow && parent && { parent }),
         dependency: key,
         detail: `lock entry for ${key}, ${where}, records ref ${shortSha(pin.ref)}, a commit SHA rather than the tag or branch it was taken from; the Actions backend rejects this pin`,
         remediation,

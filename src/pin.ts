@@ -25,6 +25,15 @@ export function pinRepository(pin: Pin): string {
   return `${pin.owner}/${pin.repo}`;
 }
 
+/** Splits `owner/repo[/path]`. */
+export function splitRepository(repository: string): {
+  readonly owner: string;
+  readonly repo: string;
+} {
+  const [owner = '', repo = ''] = repository.split('/');
+  return { owner, repo };
+}
+
 export function pinKey(owner: string, repo: string, ref: string): string {
   return `${owner.toLowerCase()}/${repo.toLowerCase()}@${ref}`;
 }
@@ -117,17 +126,25 @@ export function isAcceptedRefName(name: string): boolean {
 
 const QUALIFIED_REF_PREFIX = 'refs/';
 
+/** Whether a name is a valid ref that the backend refuses for its shape. */
+export function isDescribeName(name: string): boolean {
+  return isValidRefName(name) && DESCRIBE_SUFFIX.test(name);
+}
+
+/**
+ * Whether a tag or branch can be recorded as an entry's ref. One that looks
+ * like a commit SHA or a full ref name can't.
+ */
+export function isRecordableRefName(name: string): boolean {
+  return !name.startsWith(QUALIFIED_REF_PREFIX) && !isFullSha(name) && isAcceptedRefName(name);
+}
+
 /**
  * Whether the Actions backend accepts `ref` as the tag or branch recorded for
  * `pin`. Only a pin on a full SHA may record a ref other than its own.
  */
 export function isValidEntryRef(pin: Pin, ref: string): boolean {
-  return (
-    !ref.startsWith(QUALIFIED_REF_PREFIX) &&
-    !isFullSha(ref) &&
-    isAcceptedRefName(ref) &&
-    (isFullSha(pin.ref) || ref === pin.ref)
-  );
+  return isRecordableRefName(ref) && (isFullSha(pin.ref) || ref === pin.ref);
 }
 
 /**

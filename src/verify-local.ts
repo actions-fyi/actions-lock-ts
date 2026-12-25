@@ -1,24 +1,52 @@
-import { ActionReader, type NestedLocalUse, type RepoFiles } from './action-scan.ts';
-import {
-  Category,
-  checkUnreportedOwnShaEntries,
-  checkWorkflow,
-  localActionFinding,
-  type EntryFinding,
-  type Finding,
-} from './checks.ts';
+import type { RepoFiles } from './action-scan.ts';
+import { checkUnreportedOwnShaEntries, checkWorkflow, localActionFinding } from './checks.ts';
+import { Category, isError, type Finding, type Issue } from './issue.ts';
 import { LOCKFILE_PATH, parseLockfile, type Lockfile, type LockfileOptions } from './lockfile.ts';
-import { canonicalRef } from './pin.ts';
-import { sorted } from './text.ts';
-import { formatAction, isYamlFile, type ActionRef } from './uses.ts';
-import { isActionDefinition, scanWorkflow, WorkflowError } from './workflow.ts';
-
-const WORKFLOWS_DIRECTORY = '.github/workflows';
+import { selfRepositoryIssues, WorkflowReader, type ScannedWorkflow } from './scan.ts';
 
 export interface Report {
   /** False when any finding is an error. */
   readonly valid: boolean;
   readonly findings: readonly Finding[];
+}
+
+export interface VerifyLocalOptions extends LockfileOptions {
+  /** Paths of the workflows to check. All of them when absent. */
+  readonly paths?: readonly string[];
+  /** Whether a `./…` action that uses remote actions is only a warning. */
+  readonly ignoreLocalActions?: boolean;
+}
+
+export function toReport(findings: readonly Finding[]): Report {
+  return { valid: findings.every(({ severity }) => severity !== 'error'), findings };
+}
+
+/** Reads the lockfile. One that does not exist is an empty one. */
+export async function readLockfile(files: RepoFiles, options: LockfileOptions): Promise<Lockfile> {
+  const text = await files.read(LOCKFILE_PATH);
+  return text === undefined
+    ? { workflows: new Map(), dependencies: new Map() }
+    : parseLockfile(text, options);
+}
+
+/** Reports entries that record their own SHA, unless an error already does. */
+export function ownShaFindings(lockfile: Lockfile, issues: readonly Issue[]): readonly Finding[] {
+  const reported = new Set(issues.filter(isError).flatMap(({ entryKey }) => entryKey ?? []));
+  return checkUnreportedOwnShaEntries(lockfile, reported);
+}
+
+export function localActionIssues(
+  { path, localUses }: ScannedWorkflow,
+  ignoreLocalActions: boolean,
+): readonly Issue[] {
+  return localUses.map((use) => ({
+    finding: localActionFinding(
+      path,
+      use.path,
+      use.parent,
+      use.usesRemoteActions && !ignoreLocalActions,
+    ),
+  }));
 }
 
 /**
@@ -31,152 +59,36 @@ export interface Report {
  */
 export async function verifyLocal(
   files: RepoFiles,
-  options: LockfileOptions = {},
+  options: VerifyLocalOptions = {},
 ): Promise<Report> {
-  const workflows = await readWorkflows(files);
-  const lockfileText = await files.read(LOCKFILE_PATH);
-  const lockfile: Lockfile =
-    lockfileText === undefined
-      ? { workflows: new Map(), dependencies: new Map() }
-      : parseLockfile(lockfileText, options);
-
-  const actions = new ActionReader(files);
-  const results: EntryFinding[] = [];
-  for (const { path, text } of workflows) {
-    results.push(...(await verifyWorkflow(path, text, lockfile, actions)));
-  }
-
-  const reported = new Set(
-    results.flatMap(({ finding, entryKey }) =>
-      entryKey && finding.severity === 'error' ? [entryKey] : [],
-    ),
+  const workflows = await new WorkflowReader(files).scan(options.paths);
+  const lockfile = await readLockfile(files, options);
+  const issues = workflows.flatMap((workflow) =>
+    verifyWorkflow(workflow, lockfile, options.ignoreLocalActions ?? false),
   );
-  const findings = [
-    ...checkUnreportedOwnShaEntries(lockfile, reported),
-    ...results.map(({ finding }) => finding),
-  ];
-  return { valid: findings.every(({ severity }) => severity !== 'error'), findings };
+  return toReport([...ownShaFindings(lockfile, issues), ...issues.map(({ finding }) => finding)]);
 }
 
-interface WorkflowFile {
-  readonly path: string;
-  /** Undefined when the file vanished after it was listed. */
-  readonly text: string | undefined;
-}
-
-async function readWorkflows(files: RepoFiles): Promise<readonly WorkflowFile[]> {
-  const names = sorted(await files.list(WORKFLOWS_DIRECTORY)).filter(isYamlFile);
-  if (!names.length) {
-    throw new WorkflowError(`no workflow files found in ${WORKFLOWS_DIRECTORY}/`);
-  }
-  const workflows = await Promise.all(
-    names.map(async (name) => {
-      const path = `${WORKFLOWS_DIRECTORY}/${name}`;
-      return { path, text: await files.read(path) };
-    }),
-  );
-  const action = workflows.find(({ text }) => text !== undefined && isActionDefinition(text));
-  if (action) {
-    throw new WorkflowError(
-      `${action.path} is an action file, not a workflow: composite actions can't carry their own lockfile yet, so lock the workflows that use it instead`,
-    );
-  }
-  return workflows;
-}
-
-function unreadableWorkflow(workflow: string, reason: string): EntryFinding {
-  return {
-    finding: {
-      category: Category.InvalidWorkflow,
-      severity: 'error',
-      workflow,
-      detail: `could not parse workflow: ${reason}`,
-    },
-  };
-}
-
-async function verifyWorkflow(
-  path: string,
-  text: string | undefined,
+function verifyWorkflow(
+  workflow: ScannedWorkflow,
   lockfile: Lockfile,
-  reader: ActionReader,
-): Promise<readonly EntryFinding[]> {
-  if (text === undefined) {
-    return [unreadableWorkflow(path, 'reading workflow: the file does not exist')];
-  }
-  try {
-    const own = scanWorkflow(text);
-    const nested = await reader.scan(own.selfRepositoryActions);
-    // An unreadable reference fails the workflow: skipping it would report the
-    // rest as fully covered.
-    const problems = new Set([...own.problems, ...nested.problems]);
-    if (problems.size) {
-      return [unreadableWorkflow(path, [...problems].join('\n'))];
-    }
-
-    const versioned = new Set([
-      ...own.versionedSelfRepositoryUses,
-      ...nested.versionedSelfRepositoryUses,
-    ]);
-    const localUses: readonly (readonly [string, NestedLocalUse | undefined])[] = [
-      ...own.localPaths.map((local) => [local, undefined] as const),
-      ...nested.localUses.map((use) => [use.path, use] as const),
-    ];
-    const localFindings = await Promise.all(
-      localUses.map(async ([local, use]) =>
-        localActionFinding(path, local, use, await reader.localUsesRemoteActions(local)),
-      ),
-    );
-    const selfRepositoryActions = nested.actions.map(withCanonicalRef);
-    const workflow = {
-      path,
-      actions: uniqueActions([...own.actions.map(withCanonicalRef), ...selfRepositoryActions]),
-      selfRepositoryActions,
-    };
+  ignoreLocalActions: boolean,
+): readonly Issue[] {
+  if (workflow.loadError !== undefined) {
     return [
-      ...selfRepositoryFindings(path, [...versioned], nested.errors),
-      ...localFindings.map((finding) => ({ finding })),
-      ...checkWorkflow(workflow, lockfile),
-    ];
-  } catch (error) {
-    if (error instanceof WorkflowError) {
-      return [unreadableWorkflow(path, error.message)];
-    }
-    throw error;
-  }
-}
-
-function withCanonicalRef(action: ActionRef): ActionRef {
-  return { ...action, ref: canonicalRef(action.ref) };
-}
-
-function uniqueActions(actions: readonly ActionRef[]): readonly ActionRef[] {
-  return [...new Map(actions.map((action) => [formatAction(action), action])).values()];
-}
-
-function selfRepositoryFindings(
-  workflow: string,
-  versioned: readonly string[],
-  errors: readonly string[],
-): readonly EntryFinding[] {
-  const common = {
-    category: Category.InvalidSelfRepositoryRef,
-    severity: 'error',
-    workflow,
-  } as const;
-  const versionedFindings: readonly Finding[] = versioned.length
-    ? [
-        {
-          ...common,
-          detail: `self repository actions must not carry an @ref: ${versioned.join(', ')}`,
-          remediation: 'drop the `@ref` suffix — `$/…` always resolves to the running ref',
+      {
+        finding: {
+          category: Category.InvalidWorkflow,
+          severity: 'error',
+          workflow: workflow.path,
+          detail: `could not parse workflow: ${workflow.loadError}`,
         },
-      ]
-    : [];
-  const errorFindings: readonly Finding[] = errors.map((detail) => ({
-    ...common,
-    detail,
-    remediation: 'fix the `$/…` action path so its dependencies can be inspected',
-  }));
-  return [...versionedFindings, ...errorFindings].map((finding) => ({ finding }));
+      },
+    ];
+  }
+  return [
+    ...selfRepositoryIssues(workflow),
+    ...localActionIssues(workflow, ignoreLocalActions),
+    ...checkWorkflow(workflow, lockfile),
+  ];
 }

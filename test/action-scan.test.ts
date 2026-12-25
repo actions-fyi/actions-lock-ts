@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from 'vitest';
-import { ActionReader, normalizePath } from '../src/action-scan.ts';
+import { actionFileKey, ActionReader, normalizePath } from '../src/action-scan.ts';
 import { formatAction } from '../src/uses.ts';
 import { composite, repository } from './support.ts';
 
@@ -31,6 +31,17 @@ describe('ActionReader.scan', () => {
     const scan = await new ActionReader(files).scan(['$/actions/root']);
     expect({ ...scan, actions: scan.actions.map(formatAction) }).toEqual({
       actions: ['vendor/tool@v1', 'actions/checkout@v4'],
+      files: new Map([
+        [
+          actionFileKey({ owner: 'vendor', repo: 'tool', path: '', ref: 'v1' }),
+          ['actions/root/action.yml'],
+        ],
+        [
+          actionFileKey({ owner: 'actions', repo: 'checkout', path: '', ref: 'v4' }),
+          ['actions/child/action.yaml'],
+        ],
+      ]),
+      images: [{ kind: 'tag', name: 'alpine:3.18', where: '$/actions/child' }],
       localUses: [
         { path: './workspace', parent: '$/actions/root', file: 'actions/root/action.yml' },
         { path: './workspace', parent: '$/actions/child', file: 'actions/child/action.yaml' },
