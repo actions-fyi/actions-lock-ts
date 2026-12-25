@@ -14,6 +14,7 @@ workflows:
     '.github/workflows/pr-metadata.yml': []
     '.github/workflows/renovate.yml': []
     '.github/workflows/title-edit.yml': []
+    '.github/workflows/typescript.yml': []
     '.github/workflows/vulncheck.yml': []
     '.github/workflows/workflow-sync.yml': []
     '.github/workflows/zizmor.yml': []

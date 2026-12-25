@@ -283,6 +283,34 @@ remotes:
         issues: read
       apply:
         issues: write
+  actions-fyi/shared-workflows/.github/workflows/_typescript.yml@v12.3.1:
+    sha: 9e73753819e2e88f9c167564d95250dbba5f5ead
+    kind: workflow
+    inputs:
+      scripts:
+        type: string
+        default: typecheck lint format:check build test
+      working-directory:
+        type: string
+        default: .
+      coverage-file:
+        type: string
+        default: coverage/cobertura-coverage.xml
+      coverage-language:
+        type: string
+        default: typescript
+      minor-types:
+        type: string
+        default: feat refactor
+    jobPermissions:
+      project:
+        contents: read
+      check:
+        contents: read
+      api:
+        contents: read
+      api-level:
+        pull-requests: read
   actions-fyi/shared-workflows/.github/workflows/_vulncheck-upload.yml@v12.3.1:
     sha: 9e73753819e2e88f9c167564d95250dbba5f5ead
     kind: workflow
@@ -306,8 +334,8 @@ remotes:
         security-events: write
         contents: read
         actions: read
-  actions-fyi/sync-workflows/.github/workflows/_workflow-sync-dispatch.yml@v0.16.0:
-    sha: 8461166cdacd56bdfe1e2998a338277220bf2d57
+  actions-fyi/sync-workflows/.github/workflows/_workflow-sync-dispatch.yml@v0.15.0:
+    sha: 68671642cc58664ed839dc6f2d7cf42bd94e6085
     kind: workflow
     inputs:
       event-type:
@@ -316,8 +344,8 @@ remotes:
     jobPermissions:
       dispatch:
         id-token: write
-  actions-fyi/sync-workflows/.github/workflows/_workflow-sync.yml@v0.16.0:
-    sha: 8461166cdacd56bdfe1e2998a338277220bf2d57
+  actions-fyi/sync-workflows/.github/workflows/_workflow-sync.yml@v0.15.0:
+    sha: 68671642cc58664ed839dc6f2d7cf42bd94e6085
     kind: workflow
     inputs:
       dry-run:
