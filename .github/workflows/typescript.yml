@@ -20,4 +20,4 @@ jobs:
       contents: read # Read package.json and the lockfile, and check the package out
       # Unused on pushes, but _typescript.yml declares it for the API level of pull requests.
       pull-requests: read # Read the pull request's title for its API level
-    uses: actions-fyi/shared-workflows/.github/workflows/_typescript.yml@v12.3.1
+    uses: actions-fyi/shared-workflows/.github/workflows/_typescript.yml@v12.3.2
