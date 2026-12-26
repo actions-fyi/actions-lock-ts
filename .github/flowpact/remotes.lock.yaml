@@ -125,6 +125,17 @@ remotes:
     jobPermissions:
       rerun:
         actions: write
+  actions-fyi/shared-workflows/.github/workflows/_npm-release.yml@v14.0.0:
+    sha: a6a58687523e17208a005afacf3b7692801f445a
+    kind: workflow
+    jobPermissions:
+      check:
+        contents: read
+      build:
+        contents: read
+      publish:
+        contents: read
+        id-token: write
   actions-fyi/shared-workflows/.github/workflows/_pr-metadata.yml@v12.4.0:
     sha: 60d033e1c265b76756bda5dcfae44b855a82283d
     kind: workflow
