@@ -12,6 +12,7 @@ workflows:
     '.github/workflows/flowpact.yml': []
     '.github/workflows/label-sync.yml': []
     '.github/workflows/npm-release.yml': []
+    '.github/workflows/oxfmt.yml': []
     '.github/workflows/pr-metadata.yml': []
     '.github/workflows/renovate.yml': []
     '.github/workflows/title-edit.yml': []
