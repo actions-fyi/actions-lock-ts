@@ -20,4 +20,4 @@ jobs:
     permissions:
       contents: read # Check the repository out, and compare the tag with the default branch
       id-token: write # Publish to npm with trusted publishing, and sign the provenance
-    uses: actions-fyi/shared-workflows/.github/workflows/_npm-release.yml@v14.0.0
+    uses: actions-fyi/shared-workflows/.github/workflows/_npm-release.yml@v14.1.1
