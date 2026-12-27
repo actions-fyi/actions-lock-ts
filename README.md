@@ -41,6 +41,27 @@ A locked pin stays as it is while it is valid. These options change that:
 | `onboard: false`      | Refuses to add workflows and actions that have no entry yet.                                                                |
 | `paths`               | Handles only the given workflows.                                                                                           |
 
+## Update only what a change needs
+
+`lock` brings the whole lockfile up to date. For a pull request that is too much: a lockfile makes sure that the code you reviewed is the code that runs, so the update should hold nothing that the pull request didn't ask for. `lockChanges` compares two versions of a repository, and returns only the update that the changes between them call for:
+
+```ts
+import { lockChanges } from '@actions-fyi/actions-lock';
+
+const { valid, findings, older, changes } = await lockChanges(base, head, github);
+```
+
+`base` and `head` read files like `files` above. For a pull request, `base` is the commit that its branch started from, not the current state of the target branch. `changes` holds the files to change in `head`.
+
+- An action that the head adds, or whose version it changes, gets an entry, along with the actions it uses in turn. The other actions of the same workflow are left alone, and their lines too.
+- An action that is still used keeps its commit. When the head dropped its entry, the entry comes back from the base, even if the tag has moved since.
+- An entry that the head changed itself is checked with GitHub. If it has another commit for the same version, that is a `pin-moved` warning.
+- Entries that nothing uses any more are removed.
+- Errors that the base had already are in `older`. They don't make the result invalid and aren't repaired. `lockChanges` finds them without asking GitHub, so it does not notice when an unchanged pin has become unreachable. `verify` does.
+- A workflow that the lockfile leaves out stays out, unless all its actions are new. Locking only some of its actions would break it. When neither version has a lockfile, there is nothing to do.
+
+It takes the options of `lock`, except for `paths`, `relock` and `acceptMoved`. `narrow` and `migrateLocalActions` only change lines that are new.
+
 ## Check a repository
 
 `verify(files, github)` makes the same checks and changes nothing. It finds workflows and lockfiles that disagree, commits that don't belong to the locked repository, and refs that have moved.
