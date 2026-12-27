@@ -5,7 +5,7 @@ import type { GitHub, RepositoryIds } from './github.ts';
 import { attempt, briefly, LookupError, retryFields, type GitHubClient } from './github-client.ts';
 import { Category, isError, keyOfAction, type Finding, type Issue } from './issue.ts';
 import { RefusedWriteError, type LockState } from './lock-state.ts';
-import { LOCKFILE_PATH } from './lockfile.ts';
+import { LOCKFILE_PATH, type Lockfile } from './lockfile.ts';
 import { serializeLockfile } from './lockfile-writer.ts';
 import { unreachableRemediation } from './pin-check.ts';
 import { pinKey, splitRepository } from './pin.ts';
@@ -21,7 +21,7 @@ import {
 import { migrateLocalUses, rewriteUses } from './rewrite.ts';
 import { WorkflowReader, type ScannedWorkflow } from './scan.ts';
 import { isFullSha, shortSha } from './text.ts';
-import { ownShaFindings, toReport, type Report } from './verify-local.ts';
+import { ownShaFindings, readLockfile, toReport, type Report } from './verify-local.ts';
 import {
   examine,
   refuseOnboarding,
@@ -69,12 +69,16 @@ type Outcome =
 
 const REFUSED: Outcome = { kind: 'refused' };
 
-/** Turns `./…` into `$/…` where this repository has the action. */
-async function migrate(
+/**
+ * Turns `./…` into `$/…` where this repository has the action, except for the
+ * paths in `kept`.
+ */
+export async function migrate(
   reader: WorkflowReader,
   workflow: ScannedWorkflow,
+  kept: ReadonlySet<string> = new Set(),
 ): Promise<ScannedWorkflow> {
-  const own = workflow.localUses.filter(({ parent }) => !parent);
+  const own = workflow.localUses.filter(({ path, parent }) => !parent && !kept.has(path));
   const existing = await Promise.all(own.map(({ path }) => reader.hasLocalAction(path)));
   const paths = new Set(own.filter((_, index) => existing[index]).map(({ path }) => path));
   return paths.size
@@ -350,16 +354,65 @@ function dropSettled({ report, rewrites }: WorkflowPlan, state: LockState): void
   });
 }
 
-function changedFiles(
-  outcome: Extract<Outcome, { kind: 'ready' }>,
-  originals: ReadonlyMap<string, string | undefined>,
-  options: LockOptions,
-): ReadonlyMap<string, string | undefined> {
-  const all = [
-    ...outcome.texts,
-    [LOCKFILE_PATH, serializeLockfile(outcome.state, options)] as const,
-  ];
-  return new Map(all.filter(([path, text]) => originals.get(path) !== text));
+/** What to lock, and where. */
+export interface LockInput {
+  readonly files: RepoFiles;
+  readonly client: GitHubClient;
+  readonly reader: WorkflowReader;
+  readonly workflows: readonly ScannedWorkflow[];
+  readonly lockfile: Lockfile;
+  readonly options: LockOptions;
+  /** Entries to read again, see {@link RunInput.unread}. */
+  readonly unread?: ReadonlySet<string>;
+  /** Repositories each workflow locks besides those in `lockfile`. */
+  readonly tracked?: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+/** What a run made of the given workflows. */
+export interface LockOutcome {
+  readonly findings: readonly Finding[];
+  /** The new content. Absent when an error keeps everything as it is. */
+  readonly written?: {
+    readonly lockfile: Lockfile;
+    /** The text of each workflow, by its path. */
+    readonly texts: ReadonlyMap<string, string>;
+  };
+}
+
+/** Locks the given workflows and leaves all others in the lockfile alone. */
+export async function lockWorkflows(input: LockInput): Promise<LockOutcome> {
+  const { files, options, tracked } = input;
+  const acceptMoved = options.acceptMoved ?? false;
+  const mode = { isReadOnly: false, relock: acceptMoved || (options.relock ?? false), acceptMoved };
+  const [examination, cooldown] = await Promise.all([
+    examine({ ...input, mode }),
+    readCooldown(files),
+  ]);
+  const { reports, github, deleted } = examination;
+  if (options.onboard === false) {
+    reports.forEach((report) => refuseOnboarding(report, tracked?.get(report.path)));
+  }
+  const outcome = await prepareSafely(examination, mode, options);
+  if (outcome.kind === 'refused') {
+    reports.forEach((report) => report.restoreAll());
+    return { findings: [...cooldown.findings, ...reportFindings(reports)] };
+  }
+
+  const { plans } = outcome.write;
+  plans.forEach((plan) => dropSettled(plan, outcome.state));
+  const notes = await Promise.all([
+    options.narrow === false ? [] : versionRefFindings(plans, github),
+    freshTagFindings(plans, github, cooldown.days),
+  ]);
+  return {
+    findings: [
+      ...cooldown.findings,
+      ...deleted.map(deletedFinding),
+      ...reportFindings(reports),
+      ...notes.flat(),
+    ],
+    written: { lockfile: outcome.state, texts: outcome.texts },
+  };
 }
 
 /**
@@ -381,42 +434,22 @@ export async function lock(
   const workflows = options.migrateLocalActions
     ? await Promise.all(found.map((workflow) => migrate(reader, workflow)))
     : found;
-  const acceptMoved = options.acceptMoved ?? false;
-  const mode = { isReadOnly: false, relock: acceptMoved || (options.relock ?? false), acceptMoved };
-  const [examination, cooldown, lockfileText] = await Promise.all([
-    examine({ files, client, reader, workflows, options, mode }),
-    readCooldown(files),
-    files.read(LOCKFILE_PATH),
-  ]);
-  const { reports, github, deleted } = examination;
-  if (options.onboard === false) {
-    reports.forEach(refuseOnboarding);
+  const lockfile = await readLockfile(files, options);
+  const input = { files, client, reader, workflows, lockfile, options };
+  const { findings, written } = await lockWorkflows(input);
+  if (!written) {
+    return { ...toReport(findings), changes: new Map() };
   }
-  const outcome = await prepareSafely(examination, mode, options);
-  if (outcome.kind === 'refused') {
-    reports.forEach((report) => report.restoreAll());
-    const report = toReport([...cooldown.findings, ...reportFindings(reports)]);
-    return { ...report, changes: new Map() };
-  }
-
-  const { plans } = outcome.write;
-  plans.forEach((plan) => dropSettled(plan, outcome.state));
-  const notes = await Promise.all([
-    options.narrow === false ? [] : versionRefFindings(plans, github),
-    freshTagFindings(plans, github, cooldown.days),
-  ]);
-  const report = toReport([
-    ...cooldown.findings,
-    ...deleted.map(deletedFinding),
-    ...ownShaFindings(outcome.state, []).map(leftoverFinding),
-    ...reportFindings(reports),
-    ...notes.flat(),
-  ]);
   const originals = new Map<string, string | undefined>([
     ...found.map(({ path, text }) => [path, text] as const),
-    [LOCKFILE_PATH, lockfileText],
+    [LOCKFILE_PATH, await files.read(LOCKFILE_PATH)],
   ]);
-  return { ...report, changes: changedFiles(outcome, originals, options) };
+  const leftovers = ownShaFindings(written.lockfile, []).map(leftoverFinding);
+  const changes = [
+    ...written.texts,
+    [LOCKFILE_PATH, serializeLockfile(written.lockfile, options)] as const,
+  ].filter(([path, text]) => originals.get(path) !== text);
+  return { ...toReport([...leftovers, ...findings]), changes: new Map(changes) };
 }
 
 /** Like {@link prepare}, but reports a write that would break the lockfile. */

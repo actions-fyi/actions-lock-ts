@@ -145,18 +145,29 @@ export class Resolver {
   /** Failed lookups, so that workflows with the same broken use share one. */
   readonly #failures = new Map<string, LookupError>();
   readonly #locked: ReadonlySet<string>;
+  readonly #unreadCommits = new Map<string, string>();
   /** Uses whose repository keeps its written name, by {@link keyOfAction}. */
   readonly #keptNames: ReadonlySet<string>;
 
   /**
    * `locked` are entries to take from the lockfile instead of GitHub.
    * `keptNames` are actions that `$/…` action files name, which stay as written.
+   * `unread` are keys of locked entries to read again, at their locked commit.
    */
-  constructor(github: GitHub, locked: readonly Dependency[], keptNames: readonly ActionRef[]) {
+  constructor(
+    github: GitHub,
+    locked: readonly Dependency[],
+    keptNames: readonly ActionRef[],
+    unread: ReadonlySet<string> = new Set(),
+  ) {
     this.#github = github;
     this.#keptNames = new Set(keptNames.map(keyOfAction));
-    this.#locked = new Set(locked.map(dependencyKey));
+    this.#locked = new Set(locked.map(dependencyKey).filter((key) => !unread.has(key)));
     for (const dependency of locked) {
+      if (unread.has(dependencyKey(dependency))) {
+        this.#unreadCommits.set(dependencyKey(dependency), dependency.sha);
+        continue;
+      }
       const { repository, ref } = dependency;
       const action = { ...splitRepository(repository), path: '', ref };
       this.#cache.set(cacheKey(action), { dependency, composite: NOTHING });
@@ -305,7 +316,7 @@ export class Resolver {
   /** An entry covers all folders of its repository, so they share its commit. */
   #lockedCommit(action: ActionRef): string | undefined {
     const locked = this.#cache.get(cacheKey({ ...action, path: '' }))?.dependency;
-    return locked?.fromLock ? locked.sha : undefined;
+    return locked?.fromLock ? locked.sha : this.#unreadCommits.get(keyOfAction(action));
   }
 
   #store(action: ActionRef, file: ActionFile): void {

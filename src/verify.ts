@@ -1,11 +1,18 @@
 import type { RepoFiles } from './action-scan.ts';
 import { diagnose, isUnreadable, splitByEntry } from './diagnose.ts';
 import { GitHub } from './github.ts';
+import { repositoryOf } from './checks.ts';
 import type { GitHubClient } from './github-client.ts';
 import { imageIssues } from './images.ts';
 import { Category, keyOfAction, type Finding, type Issue } from './issue.ts';
 import { hasUsableOrigin, LockState } from './lock-state.ts';
-import { homeHostOf, LOCKFILE_PATH, LockfileError, LockfileErrorCode } from './lockfile.ts';
+import {
+  homeHostOf,
+  LOCKFILE_PATH,
+  LockfileError,
+  LockfileErrorCode,
+  type Lockfile,
+} from './lockfile.ts';
 import { checkPins } from './pin-check.ts';
 import { RefFinder } from './ref-finder.ts';
 import { Resolver } from './resolver.ts';
@@ -33,12 +40,17 @@ export interface VerifyOptions extends VerifyLocalOptions {
 
 /** What a run knows before it asks GitHub anything. */
 export interface RunInput {
-  readonly files: RepoFiles;
   readonly client: GitHubClient;
+  readonly lockfile: Lockfile;
   readonly reader: WorkflowReader;
   readonly workflows: readonly ScannedWorkflow[];
   readonly options: VerifyOptions;
   readonly mode: RunMode;
+  /**
+   * Entries whose action files are read again at the locked commit, because a
+   * folder is used that may name other actions than the recorded ones.
+   */
+  readonly unread?: ReadonlySet<string>;
 }
 
 /** What a run found out about the workflows and their pins. */
@@ -67,8 +79,8 @@ function rejectOtherHosts(state: LockState, homeHost: string): void {
 
 /** Compares workflows and lockfile with each other, and with GitHub. */
 export async function examine(input: RunInput): Promise<Examination> {
-  const { files, client, reader, workflows, options, mode } = input;
-  const state = new LockState(await readLockfile(files, options));
+  const { client, lockfile, reader, workflows, options, mode, unread = new Set() } = input;
+  const state = new LockState(lockfile);
   const existing = new Set(workflows.map(({ path }) => path));
   const deleted = options.paths
     ? []
@@ -86,7 +98,12 @@ export async function examine(input: RunInput): Promise<Examination> {
   const resolver = new Resolver(
     github,
     mode.relock ? [] : usable,
-    workflows.flatMap(({ selfRepositoryActions }) => selfRepositoryActions),
+    // A name that is in use already stays, even if the repository has a new one.
+    workflows.flatMap(({ actions, selfRepositoryActions }) => [
+      ...selfRepositoryActions,
+      ...actions.filter((action) => unread.has(keyOfAction(action))),
+    ]),
+    unread,
   );
   const reports = workflows.map(
     (workflow) => new WorkflowReport(workflow, state.dependenciesOf(workflow.path)),
@@ -134,11 +151,20 @@ function refuseIssue(issue: Issue): Issue {
   });
 }
 
-/** Turns missing entries into a note, and keeps the run from adding them. */
-export function refuseOnboarding(report: WorkflowReport): void {
+/**
+ * Turns missing entries into a note, and keeps the run from adding them.
+ *
+ * @param tracked Repositories that the workflow locks, besides those that its
+ * findings already tell.
+ */
+export function refuseOnboarding(
+  report: WorkflowReport,
+  tracked: ReadonlySet<string> = new Set(),
+): void {
   const isNew = (issue: Issue): boolean =>
     issue.finding.category === Category.NotPinned &&
     !issue.isTracked &&
+    !(issue.action && tracked.has(repositoryOf(issue.action))) &&
     !issue.isUnfixable &&
     (Boolean(issue.action) || !report.workflow.actions.length);
   const refused = report.issues.filter(isNew);
@@ -171,12 +197,13 @@ export async function verify(
   const reader = new WorkflowReader(files);
   const workflows = await reader.scan(options.paths);
   const mode = { isReadOnly: true, relock: options.relock ?? false, acceptMoved: false };
-  const input = { files, client, reader, workflows, options, mode };
+  const lockfile = await readLockfile(files, options);
+  const input = { client, lockfile, reader, workflows, options, mode };
   const { state, reports, deleted } = await examine(input);
   // Nothing is written, so what a write would have settled still stands.
   reports.forEach((report) => report.restoreAll());
   if (options.onboard === false) {
-    reports.forEach(refuseOnboarding);
+    reports.forEach((report) => refuseOnboarding(report));
   }
   const issues = reports.flatMap((report) => report.issues);
   const deletedFindings = deleted.map((workflow): Finding => ({

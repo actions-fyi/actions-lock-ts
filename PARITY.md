@@ -56,6 +56,17 @@ Findings:
 - `version-ref` names its action in `dependency`. `run-only` is also reported with `relock`.
 - An entry on another host than `homeHost` throws a `LockfileError` with the code `other-host`.
 
+## Only in this library
+
+`lockChanges` has no counterpart in the Go tool, which always looks at whole workflows. For a base without errors, it writes the same lockfile as `lock`, with these exceptions:
+
+- It leaves alone what the head didn't change: it doesn't narrow or migrate an older line, and doesn't ask GitHub about an older pin.
+- When the head uses another folder of a locked action, it reads what that folder uses. `lock` stops with `incomplete-lockfile`, because the recorded uses lack it. If the folders in use have changed, uses that none of them has are removed.
+- Pins that the head dropped come back from the base. `lock` looks them up again.
+- An action that the head has locked at a partial version stays there.
+
+The category `pin-moved` is its own as well.
+
 ## Messages
 
 - YAML syntax errors, wrong shapes, repeated keys, missing action files and newer lockfile formats are worded differently.
