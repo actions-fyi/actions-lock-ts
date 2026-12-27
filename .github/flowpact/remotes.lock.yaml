@@ -2,8 +2,8 @@
 # The interfaces of the remote reusable workflows and actions this repository uses, at the commit each resolved to.
 version: 1
 remotes:
-  actions-fyi/shared-workflows/.github/workflows/_actions-lock.yml@v14.1.2:
-    sha: 7a1eb74d06380e484e00a354a47e3814da4790bb
+  actions-fyi/shared-workflows/.github/workflows/_actions-lock.yml@v16.1.0:
+    sha: 8cf32c7586e1a3bbc30a232d11f2cd7e4286bb9e
     kind: workflow
     jobPermissions:
       changes:
@@ -73,8 +73,8 @@ remotes:
         contents: read
         actions: read
         id-token: write
-  actions-fyi/shared-workflows/.github/workflows/_explain.yml@v14.1.2:
-    sha: 7a1eb74d06380e484e00a354a47e3814da4790bb
+  actions-fyi/shared-workflows/.github/workflows/_explain.yml@v16.1.0:
+    sha: 8cf32c7586e1a3bbc30a232d11f2cd7e4286bb9e
     kind: workflow
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN:
