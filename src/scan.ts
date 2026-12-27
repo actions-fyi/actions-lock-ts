@@ -59,6 +59,27 @@ export class WorkflowReader {
     return await Promise.all((await this.#list(paths)).map((path) => this.scanFile(path)));
   }
 
+  /**
+   * Scans every workflow, also when there is none. A file that is no workflow
+   * counts as one that can't be read.
+   */
+  async scanAll(): Promise<readonly ScannedWorkflow[]> {
+    const names = sorted(await this.#files.list(WORKFLOWS_DIRECTORY)).filter(isYamlFile);
+    return await Promise.all(
+      names.map(async (name) => {
+        const path = `${WORKFLOWS_DIRECTORY}/${name}`;
+        try {
+          return await this.scanFile(path);
+        } catch (error) {
+          if (error instanceof WorkflowError) {
+            return unreadable(path, '', error.message);
+          }
+          throw error;
+        }
+      }),
+    );
+  }
+
   async #list(paths: readonly string[] | undefined): Promise<readonly string[]> {
     const names = sorted(await this.#files.list(WORKFLOWS_DIRECTORY)).filter(isYamlFile);
     const all = names.map((name) => `${WORKFLOWS_DIRECTORY}/${name}`);

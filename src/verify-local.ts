@@ -69,7 +69,8 @@ export async function verifyLocal(
   return toReport([...ownShaFindings(lockfile, issues), ...issues.map(({ finding }) => finding)]);
 }
 
-function verifyWorkflow(
+/** Checks one workflow without asking GitHub. */
+export function verifyWorkflow(
   workflow: ScannedWorkflow,
   lockfile: Lockfile,
   ignoreLocalActions: boolean,

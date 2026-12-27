@@ -18,4 +18,5 @@ export { verifyLocal, type Report, type VerifyLocalOptions } from './verify-loca
 export { scanWorkflow, WorkflowError, type WorkflowScan } from './workflow.ts';
 export type { GitHubClient } from './github-client.ts';
 export { lock, type LockOptions, type LockResult } from './lock.ts';
+export { lockChanges, type ChangeOptions, type ChangeResult } from './lock-changes.ts';
 export { verify, type VerifyOptions } from './verify.ts';
