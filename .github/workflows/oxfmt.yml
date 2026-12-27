@@ -21,4 +21,4 @@ jobs:
     # What the oxfmt job of _oxfmt.yml declares; a called job can't get more.
     permissions:
       contents: read # Check the repository out
-    uses: actions-fyi/shared-workflows/.github/workflows/_oxfmt.yml@v16.1.0
+    uses: actions-fyi/shared-workflows/.github/workflows/_oxfmt.yml@v17.0.0
