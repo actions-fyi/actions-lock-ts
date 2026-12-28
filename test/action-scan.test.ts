@@ -112,5 +112,6 @@ test.each([
     'mid/action.yml': composite('./outer', './leaf'),
     'leaf/action.yml': composite('actions/checkout@v4'),
   });
-  expect(await new ActionReader(files).localUsesRemoteActions(path)).toBe(expected);
+  const found = await new ActionReader(files).remoteActionsOfLocal(path);
+  expect(Boolean(found.length)).toBe(expected);
 });

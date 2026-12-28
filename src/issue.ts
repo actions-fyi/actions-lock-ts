@@ -3,7 +3,8 @@ import type { ActionRef } from './uses.ts';
 
 /**
  * What a finding is about. The names are the ones `gh actions-lock` reports,
- * except for `pin-moved`, which only comparing two versions can find.
+ * except for `pin-moved` and `pin-outdated`, which only comparing two versions
+ * can find.
  */
 export const Category = {
   /** The workflow uses no actions. */
@@ -34,6 +35,8 @@ export const Category = {
   RefMoved: 'ref-moved',
   /** A change locks the same action to another commit than before. */
   PinMoved: 'pin-moved',
+  /** A change locks an older commit than the tag or branch names now. */
+  PinOutdated: 'pin-outdated',
   /** A release tag points at another commit than the locked one. */
   TagCommitMismatch: 'tag-commit-mismatch',
   /** A tag or branch named like a commit SHA leads to another commit. */

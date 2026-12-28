@@ -1,7 +1,7 @@
 import type { RepoFiles } from './action-scan.ts';
 import { freshTagFinding, readCooldown } from './cooldown.ts';
 import { dependencyKey } from './dependency.ts';
-import type { GitHub, RepositoryIds } from './github.ts';
+import { GitHub, type RepositoryIds } from './github.ts';
 import { attempt, briefly, LookupError, retryFields, type GitHubClient } from './github-client.ts';
 import { Category, isError, keyOfAction, type Finding, type Issue } from './issue.ts';
 import { RefusedWriteError, type LockState } from './lock-state.ts';
@@ -357,13 +357,15 @@ function dropSettled({ report, rewrites }: WorkflowPlan, state: LockState): void
 /** What to lock, and where. */
 export interface LockInput {
   readonly files: RepoFiles;
-  readonly client: GitHubClient;
+  readonly github: GitHub;
   readonly reader: WorkflowReader;
   readonly workflows: readonly ScannedWorkflow[];
   readonly lockfile: Lockfile;
   readonly options: LockOptions;
   /** Entries to read again, see {@link RunInput.unread}. */
   readonly unread?: ReadonlySet<string>;
+  /** Entries to replace, see {@link RunInput.outdated}. */
+  readonly outdated?: ReadonlySet<string>;
   /** Repositories each workflow locks besides those in `lockfile`. */
   readonly tracked?: ReadonlyMap<string, ReadonlySet<string>>;
 }
@@ -381,14 +383,14 @@ export interface LockOutcome {
 
 /** Locks the given workflows and leaves all others in the lockfile alone. */
 export async function lockWorkflows(input: LockInput): Promise<LockOutcome> {
-  const { files, options, tracked } = input;
+  const { files, github, options, tracked } = input;
   const acceptMoved = options.acceptMoved ?? false;
   const mode = { isReadOnly: false, relock: acceptMoved || (options.relock ?? false), acceptMoved };
   const [examination, cooldown] = await Promise.all([
     examine({ ...input, mode }),
     readCooldown(files),
   ]);
-  const { reports, github, deleted } = examination;
+  const { reports, deleted } = examination;
   if (options.onboard === false) {
     reports.forEach((report) => refuseOnboarding(report, tracked?.get(report.path)));
   }
@@ -435,7 +437,8 @@ export async function lock(
     ? await Promise.all(found.map((workflow) => migrate(reader, workflow)))
     : found;
   const lockfile = await readLockfile(files, options);
-  const input = { files, client, reader, workflows, lockfile, options };
+  const github = new GitHub(client);
+  const input = { files, github, reader, workflows, lockfile, options };
   const { findings, written } = await lockWorkflows(input);
   if (!written) {
     return { ...toReport(findings), changes: new Map() };

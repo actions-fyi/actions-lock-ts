@@ -1,5 +1,6 @@
 import type { RepoFiles } from './action-scan.ts';
 import { diagnose, isUnreadable, splitByEntry } from './diagnose.ts';
+import { dependencyKey } from './dependency.ts';
 import { GitHub } from './github.ts';
 import { repositoryOf } from './checks.ts';
 import type { GitHubClient } from './github-client.ts';
@@ -40,7 +41,7 @@ export interface VerifyOptions extends VerifyLocalOptions {
 
 /** What a run knows before it asks GitHub anything. */
 export interface RunInput {
-  readonly client: GitHubClient;
+  readonly github: GitHub;
   readonly lockfile: Lockfile;
   readonly reader: WorkflowReader;
   readonly workflows: readonly ScannedWorkflow[];
@@ -51,6 +52,8 @@ export interface RunInput {
    * folder is used that may name other actions than the recorded ones.
    */
   readonly unread?: ReadonlySet<string>;
+  /** Entries to replace with what their tag or branch names now. */
+  readonly outdated?: ReadonlySet<string>;
 }
 
 /** What a run found out about the workflows and their pins. */
@@ -79,7 +82,8 @@ function rejectOtherHosts(state: LockState, homeHost: string): void {
 
 /** Compares workflows and lockfile with each other, and with GitHub. */
 export async function examine(input: RunInput): Promise<Examination> {
-  const { client, lockfile, reader, workflows, options, mode, unread = new Set() } = input;
+  const { github, lockfile, reader, workflows, options, mode } = input;
+  const { unread = new Set(), outdated = new Set() } = input;
   const state = new LockState(lockfile);
   const existing = new Set(workflows.map(({ path }) => path));
   const deleted = options.paths
@@ -93,15 +97,21 @@ export async function examine(input: RunInput): Promise<Examination> {
   }
   rejectOtherHosts(state, homeHostOf(options));
 
-  const github = new GitHub(client);
-  const usable = state.allDependencies().filter(hasUsableOrigin);
+  const usable = state
+    .allDependencies()
+    .filter(
+      (dependency) => hasUsableOrigin(dependency) && !outdated.has(dependencyKey(dependency)),
+    );
   const resolver = new Resolver(
     github,
     mode.relock ? [] : usable,
     // A name that is in use already stays, even if the repository has a new one.
     workflows.flatMap(({ actions, selfRepositoryActions }) => [
       ...selfRepositoryActions,
-      ...actions.filter((action) => unread.has(keyOfAction(action))),
+      ...actions.filter((action) => {
+        const key = keyOfAction(action);
+        return unread.has(key) || outdated.has(key);
+      }),
     ]),
     unread,
   );
@@ -141,7 +151,7 @@ export async function examine(input: RunInput): Promise<Examination> {
 
 const ONBOARD_FIRST = 'onboard it first with `gh actions-lock` (without --no-onboard)';
 
-function refuseIssue(issue: Issue): Issue {
+export function refuseIssue(issue: Issue): Issue {
   const subject = issue.action ? formatAction(issue.action) : 'workflow';
   return withFinding(issue, {
     category: Category.OnboardingRequired,
@@ -198,7 +208,8 @@ export async function verify(
   const workflows = await reader.scan(options.paths);
   const mode = { isReadOnly: true, relock: options.relock ?? false, acceptMoved: false };
   const lockfile = await readLockfile(files, options);
-  const input = { client, lockfile, reader, workflows, options, mode };
+  const github = new GitHub(client);
+  const input = { github, lockfile, reader, workflows, options, mode };
   const { state, reports, deleted } = await examine(input);
   // Nothing is written, so what a write would have settled still stands.
   reports.forEach((report) => report.restoreAll());

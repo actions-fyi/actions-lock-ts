@@ -55,12 +55,15 @@ const { valid, findings, older, changes } = await lockChanges(base, head, github
 
 - An action that the head adds, or whose version it changes, gets an entry, along with the actions it uses in turn. The other actions of the same workflow are left alone, and their lines too.
 - An action that is still used keeps its commit. When the head dropped its entry, the entry comes back from the base, even if the tag has moved since.
-- An entry that the head changed itself is checked with GitHub. If it has another commit for the same version, that is a `pin-moved` warning.
+- An entry that the head added or changed itself is checked with GitHub, and has to be at the commit that its tag or branch names now. If it is at an older one, `changes` replaces it and a `pin-outdated` warning says so. That also happens when the tag or branch moved after the head was locked, which is mostly the case for branches. An action that `uses:` names by its commit SHA is not affected.
+- If an entry has another commit than in the base for the same version, that is a `pin-moved` warning.
 - Entries that nothing uses any more are removed.
 - Errors that the base had already are in `older`. They don't make the result invalid and aren't repaired. `lockChanges` finds them without asking GitHub, so it does not notice when an unchanged pin has become unreachable. `verify` does.
-- A workflow that the lockfile leaves out stays out, unless all its actions are new. Locking only some of its actions would break it. When neither version has a lockfile, there is nothing to do.
+- A workflow that the lockfile leaves out stays out, unless all its actions are new. Locking only some of its actions would break it. So an action or a version that the head adds there is an error, until the head locks the whole workflow with `gh actions-lock <path>`. With `onboard: false` it is only pointed out. When neither version has a lockfile, there is nothing to do.
 
-It takes the options of `lock`, except for `paths`, `relock` and `acceptMoved`. `narrow` and `migrateLocalActions` only change lines that are new.
+The head's lockfile is right when `valid` is true and `changes` is empty.
+
+`lockChanges` takes the options of `lock`, except for `paths`, `relock` and `acceptMoved`. `narrow` and `migrateLocalActions` only change lines that are new.
 
 ## Check a repository
 

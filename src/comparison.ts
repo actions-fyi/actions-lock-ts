@@ -5,7 +5,7 @@ import { keyOfAction } from './issue.ts';
 import { LockState } from './lock-state.ts';
 import type { LockedAction, Lockfile } from './lockfile.ts';
 import { parsePin, pinRepository } from './pin.ts';
-import type { ScannedWorkflow } from './scan.ts';
+import type { LocalUse, ScannedWorkflow } from './scan.ts';
 import { sorted } from './text.ts';
 import type { ActionRef } from './uses.ts';
 
@@ -19,6 +19,11 @@ export interface Version {
 export interface WorkflowChange {
   /** What the head added or changed. Undefined when there is nothing to lock. */
   readonly changed?: ScannedWorkflow;
+  /**
+   * What the head added to a workflow that stays out of the lockfile, so that
+   * nothing will lock it.
+   */
+  readonly unlocked?: ScannedWorkflow;
   /** What was the same in the base. Undefined for a new workflow. */
   readonly unchanged?: ScannedWorkflow;
   /** Pins to look at with `changed`: its own, and those it no longer needs. */
@@ -132,20 +137,24 @@ function mergeEntries(
   );
 }
 
+/** The given keys, and those of all entries that lead to them. */
+export function withParents(entries: Entries, keys: Iterable<string>): ReadonlySet<string> {
+  const parents = parentsByKey(entries);
+  const found = new Set(keys);
+  // A set also visits what is added to it on the way.
+  for (const key of found) {
+    parents.get(key)?.forEach((parent) => found.add(parent));
+  }
+  return found;
+}
+
 /** The keys of entries that differ from the base, or that use one that does. */
 export function changedEntries(base: Entries, merged: Entries): ReadonlySet<string> {
-  const parents = parentsByKey(merged);
-  const changed = new Set(
-    [...merged].flatMap(([key, entry]) => {
-      const old = base.get(key);
-      return old && describeEntry(old) === describeEntry(entry) ? [] : [key];
-    }),
-  );
-  // A set also visits what is added to it on the way.
-  for (const key of changed) {
-    parents.get(key)?.forEach((parent) => changed.add(parent));
-  }
-  return changed;
+  const changed = [...merged].flatMap(([key, entry]) => {
+    const old = base.get(key);
+    return old && describeEntry(old) === describeEntry(entry) ? [] : [key];
+  });
+  return withParents(merged, changed);
 }
 
 function without<TValue>(values: readonly TValue[], others: readonly TValue[]): readonly TValue[] {
@@ -172,16 +181,34 @@ type Extras = Pick<
   'localUses' | 'versionedSelfRepositoryUses' | 'selfRepositoryErrors' | 'images'
 >;
 
+/** The `./…` actions that are new, or that use an action they didn't use before. */
+function newLocalUses(uses: readonly LocalUse[], others: readonly LocalUse[]): readonly LocalUse[] {
+  const name = ({ path, parent }: LocalUse): string => JSON.stringify([path, parent]);
+  const known = new Map(others.map((use) => [name(use), new Set(use.remoteActions)]));
+  return uses.filter((use) => {
+    const before = known.get(name(use));
+    return !before || use.remoteActions.some((action) => !before.has(action));
+  });
+}
+
 /** What else a workflow has that `other` doesn't. */
 function newExtras(workflow: ScannedWorkflow, other: Extras): Extras {
   return {
-    localUses: without(workflow.localUses, other.localUses),
+    localUses: newLocalUses(workflow.localUses, other.localUses),
     versionedSelfRepositoryUses: without(
       workflow.versionedSelfRepositoryUses,
       other.versionedSelfRepositoryUses,
     ),
     selfRepositoryErrors: without(workflow.selfRepositoryErrors, other.selfRepositoryErrors),
     images: without(workflow.images, other.images),
+  };
+}
+
+/** What `newExtras` left out. */
+function otherExtras(workflow: ScannedWorkflow, extras: Extras): Extras {
+  return {
+    ...newExtras(workflow, extras),
+    localUses: without(workflow.localUses, extras.localUses),
   };
 }
 
@@ -238,7 +265,9 @@ function compareWorkflow(
   const hidesChange =
     isUnreadable(workflow) && pins.some((key) => changedKeys.has(key) && !used.has(key));
   if (hidesChange || workflow.loadError !== undefined) {
-    const isOlder = !hidesChange && before?.loadError !== undefined;
+    // Nobody can tell either what an edit to such a workflow added.
+    const isOlder =
+      !hidesChange && before?.loadError !== undefined && before.text === workflow.text;
     const part = isOlder ? { unchanged: workflow } : { changed: workflow };
     return { ...part, examined: [], kept: pins, unused: [], isListed };
   }
@@ -260,12 +289,25 @@ function compareWorkflow(
       .map(keyOfAction),
   );
   const isChanged = (action: ActionRef): boolean => changedUses.has(keyOfAction(action));
+  const extras = newExtras(workflow, before ?? NO_EXTRAS);
 
   // A workflow is locked as a whole or not at all: with only some of its
   // actions in the lockfile it would stop working.
   const wasUntracked = before && !isListed && !base.lockfile.workflows.has(path);
   if (wasUntracked && !(workflow.actions.length && workflow.actions.every(isChanged))) {
-    return { unchanged: workflow, examined: [], kept: [], unused: [], isListed };
+    const isNew = (action: ActionRef): boolean => !foldersBefore.has(actionFileKey(action));
+    const added = { ...selectActions(workflow, isNew), ...extras };
+    return {
+      ...(hasContent(added) && { unlocked: added }),
+      unchanged: {
+        ...selectActions(workflow, (action) => !isNew(action)),
+        ...otherExtras(workflow, extras),
+      },
+      examined: [],
+      kept: [],
+      unused: [],
+      isListed,
+    };
   }
 
   const touched = new Set([
@@ -281,7 +323,6 @@ function compareWorkflow(
         !keysBefore.has(key) &&
         !touched.has(repositoryOfKey(key));
 
-  const extras = newExtras(workflow, before ?? NO_EXTRAS);
   const selected = selectActions(workflow, isChanged);
   const changed = {
     ...selected,
@@ -299,7 +340,7 @@ function compareWorkflow(
     ...(before && {
       unchanged: {
         ...selectActions(workflow, (action) => !isChanged(action)),
-        ...newExtras(workflow, extras),
+        ...otherExtras(workflow, extras),
       },
     }),
     examined: pins.filter((key) => !isKept(key)),
