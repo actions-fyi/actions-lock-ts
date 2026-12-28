@@ -14,8 +14,8 @@ const WORKFLOWS_DIRECTORY = '.github/workflows';
 export interface LocalUse {
   readonly path: string;
   readonly parent?: LocalUseParent;
-  /** Whether the checked-in copy uses actions that would need a pin. */
-  readonly usesRemoteActions: boolean;
+  /** The actions that the checked-in copy uses, which would need a pin. */
+  readonly remoteActions: readonly string[];
 }
 
 /** Everything a workflow and the `$/…` actions it uses refer to. */
@@ -135,7 +135,7 @@ export class WorkflowReader {
         })),
       ].map(async (use) => ({
         ...use,
-        usesRemoteActions: await this.usesRemoteActions(use.path),
+        remoteActions: await this.#actions.remoteActionsOfLocal(use.path),
       })),
     );
     const ownActions = own.actions.map(withCanonicalRef);
@@ -165,7 +165,7 @@ export class WorkflowReader {
 
   /** Whether the checked-in action at a `./…` path uses remote actions. */
   async usesRemoteActions(path: string): Promise<boolean> {
-    return await this.#actions.localUsesRemoteActions(path);
+    return Boolean((await this.#actions.remoteActionsOfLocal(path)).length);
   }
 
   async hasLocalAction(path: string): Promise<boolean> {

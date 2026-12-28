@@ -64,8 +64,10 @@ Findings:
 - When the head uses another folder of a locked action, it reads what that folder uses. `lock` stops with `incomplete-lockfile`, because the recorded uses lack it. If the folders in use have changed, uses that none of them has are removed.
 - Pins that the head dropped come back from the base. `lock` looks them up again.
 - An action that the head has locked at a partial version stays there.
+- An entry that the head added or moved to an older commit than its tag or branch names now is replaced. `lock` keeps every commit in the ref's history, which its README names as a limitation. Here the base tells which entries were there before.
+- A new action in a workflow that the lockfile leaves out is an error. `lock` would add the workflow.
 
-The category `pin-moved` is its own as well.
+The categories `pin-moved` and `pin-outdated` are its own as well.
 
 ## Messages
 

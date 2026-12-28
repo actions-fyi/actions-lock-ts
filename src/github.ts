@@ -272,6 +272,10 @@ function buildQuery(parts: readonly QueryPart[]): {
   };
 }
 
+function pinId({ repository, sha, ref }: PinCheck): string {
+  return JSON.stringify([repository.toLowerCase(), sha, ref]);
+}
+
 /**
  * The questions the library asks GitHub. Each is asked at most once per run,
  * and questions about many actions share a query.
@@ -284,6 +288,7 @@ export class GitHub {
   readonly #branches = new Memo<readonly Branch[]>();
   readonly #refs = new Memo<GitRef | undefined>();
   readonly #mergeBases = new Memo<string | LookupError>();
+  readonly #pins = new Map<string, PinState>();
   readonly #ids = new Map<string, RepositoryIds>();
 
   constructor(client: GitHubClient) {
@@ -372,19 +377,23 @@ export class GitHub {
 
   /** Looks up what GitHub knows about pinned commits, in the given order. */
   async checkPins(pins: readonly PinCheck[]): Promise<readonly PinState[]> {
-    const states = await this.#batched(pins, PIN_BATCH, pinPart, (_, result) =>
+    const missing = pins.filter((pin) => !this.#pins.has(pinId(pin)));
+    const answers = await this.#batched(missing, PIN_BATCH, pinPart, (_, result) =>
       parsePinState(result),
     );
-    return states.map((state, index): PinState => {
-      if (state instanceof LookupError) {
-        return { status: 'failed', error: state };
+    missing.forEach((pin, index) => {
+      const answer = answers[index] ?? new LookupError('no result');
+      const state: PinState =
+        answer instanceof LookupError ? { status: 'failed', error: answer } : answer;
+      this.#pins.set(pinId(pin), state);
+      if (state.status === 'found') {
+        this.#rememberIds(pin.repository, state.facts);
       }
-      const repository = pins[index]?.repository;
-      if (state.status === 'found' && repository) {
-        this.#rememberIds(repository, state.facts);
-      }
-      return state;
     });
+    return pins.map(
+      (pin) =>
+        this.#pins.get(pinId(pin)) ?? { status: 'failed', error: new LookupError('no result') },
+    );
   }
 
   #rememberIds(repository: string, { ownerId, repoId }: RepositoryIds): void {

@@ -204,11 +204,12 @@ export class ActionReader {
   }
 
   /**
-   * Whether the action at a `./…` path uses remote actions, itself or through
+   * The remote actions that the action at a `./…` path uses, itself or through
    * other `./…` actions. An action that can't be read counts as using none: the
    * workspace may hold something else at run time.
    */
-  async localUsesRemoteActions(path: string): Promise<boolean> {
+  async remoteActionsOfLocal(path: string): Promise<readonly string[]> {
+    const found = new Set<string>();
     const visited = new Set<string>();
     const pending = [path];
     for (let next = pending.pop(); next !== undefined; next = pending.pop()) {
@@ -219,12 +220,10 @@ export class ActionReader {
       visited.add(directory);
       const file = await this.#tryRead(directory);
       const uses = file instanceof WorkflowError ? [] : file.uses.map((use) => parseUses(use));
-      if (uses.some(({ kind }) => kind === 'action')) {
-        return true;
-      }
+      uses.forEach((use) => use.kind === 'action' && found.add(formatAction(use.action)));
       pending.push(...uses.flatMap((use) => (use.kind === 'local' ? [use.path] : [])));
     }
-    return false;
+    return [...found];
   }
 
   /** Separates a bad action file, which is a finding, from a failed read. */

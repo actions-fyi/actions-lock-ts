@@ -3,19 +3,35 @@ import {
   changedEntries,
   compareVersions,
   selectActions,
+  withParents,
   type Comparison,
   type Version,
 } from './comparison.ts';
-import type { GitHubClient } from './github-client.ts';
+import { GitHub } from './github.ts';
+import { attempt, LookupError, type GitHubClient } from './github-client.ts';
 import { Category, isError, keyOfAction, type Finding } from './issue.ts';
 import { lockWorkflows, migrate, type LockOptions, type LockResult } from './lock.ts';
 import { LockState } from './lock-state.ts';
-import { LOCKFILE_PATH, LockfileError, parseLockfile, type Lockfile } from './lockfile.ts';
+import {
+  homeHostOf,
+  LOCKFILE_PATH,
+  LockfileError,
+  parseLockfile,
+  type Lockfile,
+} from './lockfile.ts';
 import { serializeLockfile } from './lockfile-writer.ts';
 import { parsePin, pinRepository, splitCommit } from './pin.ts';
-import { WorkflowReader, type ScannedWorkflow } from './scan.ts';
-import type { ActionRef } from './uses.ts';
-import { ownShaFindings, readLockfile, toReport, verifyWorkflow } from './verify-local.ts';
+import { selfRepositoryIssues, WorkflowReader, type ScannedWorkflow } from './scan.ts';
+import { isFullSha, shortSha } from './text.ts';
+import { formatAction, type ActionRef } from './uses.ts';
+import {
+  localActionIssues,
+  ownShaFindings,
+  readLockfile,
+  toReport,
+  verifyWorkflow,
+} from './verify-local.ts';
+import { refuseIssue } from './verify.ts';
 
 /** `relock` and `acceptMoved` are missing: they change pins for another reason. */
 export type ChangeOptions = Omit<LockOptions, 'paths' | 'relock' | 'acceptMoved'>;
@@ -58,15 +74,122 @@ function ownLocalPaths(workflow: ScannedWorkflow | undefined): ReadonlySet<strin
   return new Set(workflow?.localUses.filter(({ parent }) => !parent).map(({ path }) => path) ?? []);
 }
 
-/** The lockfile for a run, in which the pins that must stay have their own list. */
-function splitLockfile({ workflows, leftovers, dependencies, unread }: Comparison): Lockfile {
+/** A tag or branch that names another commit than the head's entry for it. */
+interface OutdatedPin {
+  readonly commit: string;
+  /** What the ref names now. Empty when GitHub did not say. */
+  readonly current: string;
+}
+
+/**
+ * Finds the entries that the head added or moved, but not to the commit that
+ * their tag or branch names now. A commit that was never in the ref's history
+ * is left to the check of every pin, which rejects it.
+ */
+async function findOutdated(
+  github: GitHub,
+  base: Lockfile,
+  { dependencies }: Comparison,
+  homeHost: string,
+): Promise<ReadonlyMap<string, OutdatedPin>> {
+  const pins = [...dependencies].flatMap(([key, { commit, hostname = homeHost }]) => {
+    const pin = parsePin(key);
+    const isReviewed = base.dependencies.get(key)?.commit.toLowerCase() === commit.toLowerCase();
+    // A commit SHA in `uses:` says itself what runs, so it can't be outdated.
+    return !pin || isFullSha(pin.ref) || isReviewed || hostname !== homeHost
+      ? []
+      : [{ key, repository: pinRepository(pin), sha: splitCommit(commit).hex, ref: pin.ref }];
+  });
+  const states = await github.checkPins(pins);
+  const found = await Promise.all(
+    pins.map(async ({ key, repository, sha }, index) => {
+      const state = states[index];
+      if (state?.status !== 'found') {
+        // Without an answer the pin is not trusted, so the run asks again.
+        return state?.status === 'failed' ? [[key, { commit: sha, current: '' }] as const] : [];
+      }
+      const { hasCommit, refCommit: current } = state.facts;
+      if (!hasCommit || !current || current.toLowerCase() === sha.toLowerCase()) {
+        return [];
+      }
+      const isInHistory = await attempt(github.contains(repository, sha, current));
+      return isInHistory instanceof LookupError || isInHistory
+        ? [[key, { commit: sha, current }] as const]
+        : [];
+    }),
+  );
+  return new Map(found.flat());
+}
+
+/** Points out the outdated pins. They are errors as long as they are in use. */
+function outdatedPins(
+  outdated: ReadonlyMap<string, OutdatedPin>,
+  lockfile: Lockfile,
+): readonly Finding[] {
+  const used = usedEntries(lockfile);
+  return [...outdated].flatMap(([dependency, { commit, current }]) => {
+    const entry = used.get(dependency);
+    if (!entry || !current) {
+      return [];
+    }
+    const isReplaced = splitCommit(entry.commit).hex.toLowerCase() !== commit.toLowerCase();
+    return [
+      {
+        category: Category.PinOutdated,
+        severity: isReplaced ? 'warning' : 'error',
+        dependency,
+        detail: `${dependency} was locked to ${shortSha(commit)}, but its tag or branch names ${shortSha(current)} now`,
+        remediation: 'lock a new or changed pin to the current commit',
+      } as const,
+    ];
+  });
+}
+
+/** Reports what the head added to workflows that the lockfile leaves out. */
+function unlockedIssues(
+  { workflows }: Comparison,
+  { ignoreLocalActions = false, onboard = true }: ChangeOptions,
+): readonly Finding[] {
+  const issues = [...workflows].flatMap(([workflow, { unlocked }]) =>
+    unlocked
+      ? [
+          ...selfRepositoryIssues(unlocked),
+          ...localActionIssues(unlocked, ignoreLocalActions),
+          ...unlocked.actions.map((action) => {
+            const issue = {
+              finding: {
+                category: Category.NotPinned,
+                severity: 'error',
+                workflow,
+                dependency: formatAction(action),
+                detail: `${formatAction(action)} is new here, but the lockfile leaves this workflow out, so nothing locks the action`,
+                remediation: `run \`gh actions-lock ${workflow}\` to lock the whole workflow, or leave the action out`,
+              },
+              action,
+            } as const;
+            return onboard ? issue : refuseIssue(issue);
+          }),
+        ]
+      : [],
+  );
+  return issues.map(({ finding }) => finding);
+}
+
+/**
+ * The lockfile for a run, in which the pins that must stay have their own list.
+ * `renewed` are entries that the run must not take as they are.
+ */
+function splitLockfile(
+  { workflows, leftovers, dependencies }: Comparison,
+  renewed: ReadonlySet<string>,
+): Lockfile {
   const lists = [...workflows].flatMap(([path, { changed, examined, kept, isListed }]) => {
     if (!changed) {
       return isListed ? [[path, kept] as const] : [];
     }
     const used = new Set(changed.actions.map(keyOfAction));
     // An action without a pin is looked up, so one to read again gets none.
-    const known = examined.filter((key) => !(unread.has(key) && used.has(key)));
+    const known = examined.filter((key) => !(renewed.has(key) && used.has(key)));
     return [
       ...(isListed ? [[path, known] as const] : []),
       ...(kept.length ? [[keptName(path), kept] as const] : []),
@@ -212,9 +335,11 @@ async function migrateNew(
  * code that runs, so an update must not bring in anything else.
  *
  * An action that the head adds, or whose version it changes, is locked with
- * all it uses. One that is still used keeps its commit, and gets it back from
+ * all it uses. An entry that the head writes itself has to be at the commit that
+ * its tag or branch names now, or it is replaced. One that is still used keeps its commit, and gets it back from
  * the base when the head dropped it. What nothing uses any more is removed. A
- * workflow that the lockfile left out before stays out.
+ * workflow that the lockfile left out before stays out, and can't get new
+ * actions until all of it is locked.
  *
  * @throws {LockfileError} when the head's lockfile can't be used.
  */
@@ -245,17 +370,25 @@ export async function lockChanges(
     options.onboard === false,
   );
 
-  const start = splitLockfile(comparison);
+  const github = new GitHub(client);
+  const outdated = await findOutdated(github, baseLockfile, comparison, homeHostOf(options));
+  // Whatever uses an outdated entry is read again, to find its new one.
+  const renewed = new Set([
+    ...comparison.unread,
+    ...withParents(comparison.dependencies, outdated.keys()),
+  ]);
+  const start = splitLockfile(comparison, renewed);
   const parts = [...comparison.workflows.values()].flatMap(({ changed }) => changed ?? []);
   const { findings, written } = parts.length
     ? await lockWorkflows({
         files: head,
-        client,
+        github,
         reader,
         workflows: parts,
         lockfile: start,
         options: { ...options, paths: parts.map(({ path }) => path) },
-        unread: comparison.unread,
+        unread: new Set([...renewed].filter((key) => !outdated.has(key))),
+        outdated: new Set(outdated.keys()),
         tracked: new Map(
           [...comparison.workflows].map(([path, { examined, kept }]) => [
             path,
@@ -274,6 +407,8 @@ export async function lockChanges(
       ({ category, workflow = '' }) =>
         category !== Category.RunOnly || !workflows.get(workflow)?.actions.length,
     ),
+    ...unlockedIssues(comparison, options),
+    ...outdatedPins(outdated, written ? lockfile : headLockfile),
     ...movedPins(baseLockfile, lockfile),
     ...(isBroken
       ? [

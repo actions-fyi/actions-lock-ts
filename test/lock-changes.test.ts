@@ -360,9 +360,74 @@ describe('leaves older problems alone', async () => {
       ...start,
       [RELEASE]: workflow('octo/other@v1', 'octo/tool@v1'),
     });
-    expect(outcome.valid).toBe(true);
-    expect(outcome.changes.size).toBe(0);
-    expect(outcome.older).toHaveLength(2);
+    expect({ valid: outcome.valid, changes: outcome.changes }).toEqual({
+      valid: false,
+      changes: new Map(),
+    });
+    expect(outcome.findings).toEqual([
+      expect.objectContaining({
+        category: Category.NotPinned,
+        severity: 'error',
+        workflow: RELEASE,
+        dependency: 'octo/tool@v1',
+        remediation: expect.stringContaining(`gh actions-lock ${RELEASE}`),
+      }),
+    ]);
+    expect(outcome.older.map(({ dependency }) => dependency)).toEqual(['octo/other@v1']);
+  });
+
+  describe('a workflow that the lockfile leaves out', async () => {
+    const start = {
+      ...(await locked({ [CI]: workflow('octo/tool@v1') })),
+      [ACTION]: composite('octo/tool@v1'),
+      [RELEASE]: workflow('octo/other@v1', './tools/build', '$/tools/build'),
+    };
+
+    test.each([
+      [
+        'a new version',
+        { [RELEASE]: workflow('octo/other@v2.0.0', '$/tools/build') },
+        ['error not-pinned'],
+      ],
+      [
+        'another folder',
+        { [RELEASE]: workflow('octo/other@v1', 'octo/other/sub@v1', '$/tools/build') },
+        ['error not-pinned'],
+      ],
+      [
+        'an action of a $/ action and of a ./ action',
+        { [ACTION]: composite('octo/tool@v1', 'octo/child@v1') },
+        ['error local-action', 'error not-pinned'],
+      ],
+      [
+        'a new ./ action',
+        { [RELEASE]: workflow('octo/other@v1', '$/tools/build', './tools/../tools/build') },
+        ['error local-action'],
+      ],
+    ])('must not get %s', async (_, files, categories) => {
+      const { valid, findings } = await run(start, { ...start, ...files });
+      expect(valid).toBe(false);
+      expect(categoriesOf(findings)).toEqual(categories);
+    });
+
+    test('may lose actions and change otherwise', async () => {
+      const outcome = await run(start, { ...start, [RELEASE]: `${workflow('octo/other@v1')}# x` });
+      expect(outcome).toMatchObject({ valid: true, findings: [], requests: [] });
+      expect(outcome.older).toHaveLength(1);
+    });
+
+    test('is right again once all of it is locked', async () => {
+      const more = { ...start, [RELEASE]: workflow('octo/other@v1', 'octo/child@v1') };
+      const outcome = await run(start, await locked(more, NOW));
+      expect(outcome).toMatchObject({ valid: true, findings: [], older: [], changes: new Map() });
+    });
+
+    test('only gets a note with onboard: false', async () => {
+      const head = { ...start, [RELEASE]: workflow('octo/other@v1', 'octo/child@v1') };
+      const { valid, findings } = await run(start, head, { onboard: false });
+      expect(valid).toBe(true);
+      expect(categoriesOf(findings)).toEqual(['info onboarding-required']);
+    });
   });
 
   test('locks such a workflow when the head brings all its actions', async () => {
@@ -399,6 +464,13 @@ describe('leaves older problems alone', async () => {
     expect(categoriesOf(outcome.older)).toEqual(['error invalid-workflow']);
   });
 
+  test('counts an unreadable workflow as new once it is edited', async () => {
+    const bad = { ...(await locked({ [CI]: workflow('octo/tool@v1') })), [RELEASE]: 'jobs: [' };
+    const { findings, older } = await run(bad, { ...bad, [RELEASE]: 'jobs: [ # evil' });
+    expect(categoriesOf(findings)).toEqual(['error invalid-workflow']);
+    expect(older).toEqual([]);
+  });
+
   test('refuses changed entries that an unreadable workflow may use', async () => {
     const good = await locked({ [CI]: workflow('octo/tool@v1') });
     const bad = { ...good, [CI]: 'jobs: [' };
@@ -412,8 +484,8 @@ describe('leaves older problems alone', async () => {
   test('takes a broken base lockfile for an empty one', async () => {
     const good = await locked({ [CI]: workflow('octo/tool@v1') });
     const outcome = await run({ ...good, [LOCKFILE_PATH]: 'broken' }, good);
-    expect(outcome).toMatchObject({ valid: true, older: [] });
-    expect(outcome.changes.size).toBe(0);
+    expect(outcome).toMatchObject({ valid: true, older: [], pins: { 'octo/tool@v1': 'second' } });
+    expect(categoriesOf(outcome.findings)).toEqual(['warning pin-outdated']);
     await expect(run(good, { ...good, [LOCKFILE_PATH]: 'broken' })).rejects.toThrow(LockfileError);
   });
 
@@ -425,6 +497,111 @@ describe('leaves older problems alone', async () => {
     expect(categoriesOf(outcome.findings)).toContain('error local-action');
     expect(categoriesOf(outcome.older)).toEqual(['error local-action']);
   });
+});
+
+describe('wants new and changed pins at the current commit', async () => {
+  const base = await locked({ [CI]: workflow('octo/tool@v1', 'octo/parent@v1') });
+  const reset = (files: Files, name: string): Files =>
+    edit(files, (text) => text.replace(shaOf(name, 'second'), shaOf(name, 'first')));
+  const add = async (...uses: readonly string[]): Promise<Files> =>
+    await locked({ ...base, [CI]: workflow('octo/tool@v1', 'octo/parent@v1', ...uses) }, NOW);
+
+  const kept = { 'octo/tool@v1': 'first', 'octo/parent@v1': 'first', 'octo/child@v1': 'first' };
+
+  test.each([
+    ['a tag', 'octo/other@v1', 'octo/other'],
+    ['a branch', 'octo/other@main', 'octo/other'],
+    ['a full version', 'octo/other@v2.0.0', 'octo/other'],
+  ])('replaces an older commit of %s', async (_, use, name) => {
+    const head = await add(use);
+    expect((await run(base, head)).changes).toEqual(new Map());
+    const outcome = await run(base, reset(head, name));
+    expect(outcome.valid).toBe(true);
+    expect(outcome.after).toEqual(head);
+    expect(outcome.pins).toEqual({ ...kept, [use]: 'second' });
+    expect(outcome.findings).toEqual([
+      expect.objectContaining({
+        category: Category.PinOutdated,
+        severity: 'warning',
+        dependency: use,
+      }),
+    ]);
+    expect((await run(base, outcome.after)).changes).toEqual(new Map());
+  });
+
+  test('replaces a pin that moved from the base to another older commit', async () => {
+    const start = await locked({ [CI]: workflow('octo/tool@v1', 'octo/parent@v1') }, NOW);
+    for (const name of ['octo/tool', 'octo/child']) {
+      const outcome = await run(start, reset(start, name));
+      expect(outcome).toMatchObject({ valid: true, after: start });
+      expect(categoriesOf(outcome.findings)).toEqual(['warning pin-outdated']);
+    }
+  });
+
+  test('replaces what a new action uses, and what a planted entry offers', async () => {
+    const start = await locked({ [CI]: workflow('octo/tool@v1') });
+    const files = { [CI]: workflow('octo/tool@v1', 'octo/parent@v1') };
+    const head = await locked({ ...start, ...files }, NOW);
+    expect((await run(start, reset(head, 'octo/child'))).after).toEqual(head);
+    const planted = edit(reset(head, 'octo/child'), (text) =>
+      text.replace("        - 'octo/parent@v1'\n", ''),
+    );
+    expect((await run(start, planted)).after).toEqual(head);
+  });
+
+  test('keeps the commit of the base, whatever the tag names now', async () => {
+    const head = await add('octo/other@v1');
+    const { pins, findings } = await run(base, head);
+    expect(pins).toEqual({ ...kept, 'octo/other@v1': 'second' });
+    expect(findings).toEqual([]);
+  });
+
+  test('takes a commit SHA in the workflow as it is', async () => {
+    const use = `octo/other@${shaOf('octo/other', 'first')}`;
+    const { valid, findings, changes } = await run(base, await add(use));
+    expect({ valid, changes }).toEqual({ valid: true, changes: new Map() });
+    expect(categoriesOf(findings)).toEqual(['warning sha-as-ref']);
+  });
+
+  test('rejects another commit under the SHA that the workflow names', async () => {
+    const sha = shaOf('octo/other', 'second');
+    const head = edit(await add(`octo/other@${sha}`), (text) =>
+      text.replace(`sha1-${sha}`, `sha1-${shaOf('octo/other', 'first')}`),
+    );
+    const outcome = await run(base, head).catch((error: unknown) => error);
+    expect(outcome).toSatisfy(
+      (value) => value instanceof LockfileError || !(value as Outcome).valid,
+    );
+  });
+
+  test('is an error when nothing can be written', async () => {
+    const head = reset(await add('octo/other@v1'), 'octo/other');
+    const { valid, findings } = await run(base, {
+      ...head,
+      [RELEASE]: workflow('octo/tool@v9'),
+    });
+    expect(valid).toBe(false);
+    expect(categoriesOf(findings)).toContain('error pin-outdated');
+  });
+
+  test('works with onboard: false', async () => {
+    const head = await add('octo/other@v1');
+    const outcome = await run(base, reset(head, 'octo/other'), { onboard: false });
+    expect(outcome).toMatchObject({ valid: true, after: head });
+  });
+
+  test.each(['graphql', 'GET /repos/octo/other/compare'])(
+    'does not accept a pin while %s fails',
+    async (request) => {
+      const head = await add('octo/other@v1');
+      const github = new FakeGitHub({ ...NOW, failures: [{ request, status: 502 }] });
+      const old = reset(head, 'octo/other');
+      const { valid, changes } = await lockChanges(repository(base), repository(old), github, {
+        narrow: false,
+      });
+      expect(valid && !changes.size).toBe(false);
+    },
+  );
 });
 
 describe('options', async () => {

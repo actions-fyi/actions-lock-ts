@@ -44,7 +44,7 @@ export function localActionIssues(
       path,
       use.path,
       use.parent,
-      use.usesRemoteActions && !ignoreLocalActions,
+      Boolean(use.remoteActions.length) && !ignoreLocalActions,
     ),
   }));
 }
