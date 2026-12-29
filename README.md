@@ -2,6 +2,8 @@
 
 Reads, checks and writes GitHub Actions lockfiles (`.github/workflows/actions.lock`) in TypeScript. It gives the same results as [`gh actions-lock`](https://github.com/github/gh-actions-lock), and uses no Node.js APIs, so it also runs in Cloudflare Workers.
 
+To keep the lockfile of a repository correct without writing code, see [Actions Lock Bot](https://lock.actions.fyi), a GitHub App built on this library.
+
 ```sh
 npm install @actions-fyi/actions-lock
 ```
