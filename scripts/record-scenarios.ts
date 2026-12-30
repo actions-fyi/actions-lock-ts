@@ -114,10 +114,12 @@ const socket = join(home, 'github.sock');
 await writeFile(join(home, 'config.yml'), `http_unix_socket: ${socket}\n`);
 
 let github = new FakeGitHub({ repositories: {} });
-const server = createServer(async (request, response) => {
-  const { status, body } = await answer(github, request);
-  response.writeHead(status, { 'content-type': 'application/json' });
-  response.end(JSON.stringify(body));
+const server = createServer((request, response) => {
+  // A failed answer is left unhandled, so it ends the script instead of being recorded.
+  void answer(github, request).then(({ status, body }) => {
+    response.writeHead(status, { 'content-type': 'application/json' });
+    response.end(JSON.stringify(body));
+  });
 });
 server.listen(socket);
 await once(server, 'listening');
